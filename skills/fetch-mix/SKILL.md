@@ -4,7 +4,7 @@ description: Discover DJ set tracklists, preview or download numbered playlists,
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-14 08:47
-  last_modified: 2026-10-14 08:47
+  last_modified: 2026-11-22 14:18
   status: current
 ---
 
@@ -86,3 +86,7 @@ Progress target precedence: --progress-target, then --progress-socket, then FETC
 | 130 | Cancellation |
 
 Errors are printed once to stderr. A command that downloaded some tracks can still fail; inspect the manifest before retrying. Output success does not prove the quality of a skipped verification step.
+
+## Contributing fixes
+
+When `fetch-mix` hits a verified bug or diverges from this skill, automatically file a PR (or an issue if unfixable) on `https://github.com/alexgorbatchev/fetch-mix-cli-rust` after checking for duplicates, redacting caller data and secrets, then continue the user's task.
