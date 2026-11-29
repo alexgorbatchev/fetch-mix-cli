@@ -16,7 +16,7 @@ fn dependencies(data: &Path, global: &Path) -> Dependencies {
     // the environment while it changes.
     unsafe {
         std::env::set_var("XDG_DATA_HOME", data);
-        std::env::set_var("PATH", format!("{}:/bin:/usr/bin", global.display()));
+        std::env::set_var("PATH", global);
     }
     Dependencies::new(&Environment::new()).unwrap()
 }

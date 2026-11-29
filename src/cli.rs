@@ -196,12 +196,10 @@ pub async fn execute(
         std::io::stdout().write_all(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes())?;
         return Ok(());
     }
-    if cli_command_kit::write_skill(
-        &command(mode),
-        matches,
-        &help_options(),
-        &mut std::io::stdout(),
-    )? {
+    let root = command(mode);
+    if cli_command_kit::write_completion(&root, matches, &mut std::io::stdout())?
+        || cli_command_kit::write_skill(&root, matches, &help_options(), &mut std::io::stdout())?
+    {
         return Ok(());
     }
     match matches.subcommand() {

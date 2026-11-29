@@ -4,13 +4,19 @@ description: Discover DJ set tracklists, preview or download numbered playlists,
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-14 08:47
-  last_modified: 2026-11-22 14:18
+  last_modified: 2026-11-29 01:00
   status: current
 ---
 
 # fetch-mix
 
 Use `AGENT=1 fetch-mix` for automation. Read [setup](references/setup.md) when configuring AI, external tools, or Rust release sources. Rust artifacts and this revised guide are currently local and unpublished.
+
+## Skill installation and shell completion
+
+- `fetch-mix skill install <dir>` downloads the configured skill and its companion files using Git. It creates missing parent directories, rejects an existing `<dir>/fetch-mix`, and prints `installed: <path>` on success.
+- `fetch-mix completion <shell>` writes the script to stdout in either output mode. Shells are `bash`, `elvish`, `fish`, `powershell`, and `zsh`.
+- `fetch-mix help skill install` and `fetch-mix help completion` display the corresponding command help.
 
 ## Workflow
 
