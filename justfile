@@ -1,6 +1,12 @@
 default:
     @just --list
 
+# Prepare development dependencies
+setup:
+    rustup component add clippy rustfmt llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
+    cargo fetch --locked
+
 build:
     cargo build --release --bin fetch-mix
     mkdir -p bin
