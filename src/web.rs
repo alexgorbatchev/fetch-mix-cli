@@ -19,6 +19,19 @@ impl Default for Endpoints {
         }
     }
 }
+/// Characters MixesDB page addresses encode. The address identifies a set: it
+/// is listed to callers, accepted back from them, and keys the page cache.
+const PAGE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b':')
+    .remove(b'=')
+    .remove(b'@');
 pub struct Discovery {
     client: Client,
     endpoints: Endpoints,
@@ -34,6 +47,11 @@ fn url(input: &str) -> Result<Url> {
         return Err(Error::Invalid("expected an HTTP URL".into()));
     }
     Ok(url)
+}
+/// The host without `www.`, which serves the same pages.
+fn site(url: &Url) -> Option<&str> {
+    url.host_str()
+        .map(|host| host.strip_prefix("www.").unwrap_or(host))
 }
 impl Discovery {
     pub fn new(endpoints: Endpoints) -> Result<Self> {
@@ -67,8 +85,7 @@ impl Discovery {
         query: &str,
         token: &CancellationToken,
     ) -> Result<Vec<SearchResult>> {
-        let base = url(&self.endpoints.mixes_db)?;
-        let mut api = base
+        let mut api = url(&self.endpoints.mixes_db)?
             .join("w/api.php")
             .map_err(|e| Error::Invalid(e.to_string()))?;
         api.query_pairs_mut().extend_pairs([
@@ -90,22 +107,19 @@ impl Discovery {
             query: Query,
         }
         let response: Response = serde_json::from_str(&self.text(api, token).await?)?;
-        response
+        Ok(response
             .query
             .search
             .into_iter()
-            .map(|item| {
-                let mut page = base.clone();
-                page.path_segments_mut()
-                    .map_err(|_| Error::Invalid("invalid MixesDB base".into()))?
-                    .pop_if_empty()
-                    .extend(["w", &item.title.replace(' ', "_")]);
-                Ok(SearchResult {
-                    title: item.title,
-                    url: page.to_string(),
-                })
+            .map(|item| SearchResult {
+                url: format!(
+                    "{}/w/{}",
+                    self.endpoints.mixes_db.trim_end_matches('/'),
+                    percent_encoding::utf8_percent_encode(&item.title.replace(' ', "_"), PAGE)
+                ),
+                title: item.title,
             })
-            .collect()
+            .collect())
     }
     pub async fn mirrors(
         &self,
@@ -173,7 +187,7 @@ impl Discovery {
         }
         let page = url(input)?;
         let base = url(&self.endpoints.mixes_db)?;
-        let raw = if page.host_str() == base.host_str()
+        let raw = if site(&page) == site(&base)
             && page.port_or_known_default() == base.port_or_known_default()
             && page.path().starts_with("/w/")
         {
@@ -213,63 +227,70 @@ impl Discovery {
                 .to_owned()
         };
         if let Some(cache) = cache {
-            cache.put(
+            // An unwritable cache only costs a later run its reuse.
+            let _ = cache.put(
                 &key,
                 &CachedMarkdown {
                     url: input.into(),
                     markdown: markdown.clone(),
                 },
-            )?
+            );
         }
         Ok(markdown)
     }
 }
-pub fn search_query(input: &str) -> String {
-    if let Ok(url) = Url::parse(input)
-        && url
-            .host_str()
-            .is_some_and(|h| h == "1001tracklists.com" || h == "www.1001tracklists.com")
-        && url.path().starts_with("/tracklist/")
-    {
-        let slug = url
-            .path_segments()
-            .and_then(|mut s| s.rfind(|s| !s.is_empty()))
-            .unwrap_or("");
-        let slug = if slug.to_lowercase().ends_with(".html") {
-            &slug[..slug.len() - 5]
-        } else {
-            slug
-        };
-        return slug.replace('-', " ");
-    }
-    input.into()
-}
-pub fn title_from_url(input: &str) -> String {
-    let slug = Url::parse(input)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut s| s.rfind(|s| !s.is_empty()))
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    let slug = percent_encoding::percent_decode_str(&slug).decode_utf8_lossy();
-    let slug = slug
-        .trim_end_matches(".html")
-        .trim_end_matches(".htm")
-        .replace(['_', '-'], " ");
-    if slug.is_empty() {
-        "Tracklist".into()
+/// Parses `input` as a 1001tracklists address, with or without its scheme.
+fn blocked(input: &str) -> Option<Url> {
+    let url = if input.contains("://") {
+        Url::parse(input)
     } else {
-        slug.split_whitespace()
-            .map(|word| {
-                let mut chars = word.chars();
-                chars
-                    .next()
-                    .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        Url::parse(&format!("https://{input}"))
     }
+    .ok()?;
+    let host = url.host_str()?;
+    (host == "1001tracklists.com" || host.ends_with(".1001tracklists.com")).then_some(url)
+}
+/// Whether the page is read directly. 1001tracklists blocks automated reads, so
+/// its addresses become searches.
+pub fn is_direct(input: &str) -> bool {
+    (input.starts_with("http://") || input.starts_with("https://")) && blocked(input).is_none()
+}
+pub fn search_query(input: &str) -> String {
+    let Some(url) = blocked(input).filter(|url| url.path().starts_with("/tracklist/")) else {
+        return input.into();
+    };
+    let slug = url
+        .path_segments()
+        .and_then(|mut s| s.rfind(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let slug = match slug.to_lowercase().ends_with(".html") {
+        true => &slug[..slug.len() - 5],
+        false => slug,
+    };
+    slug.replace('-', " ")
+}
+/// Names a page after the last part of its address. The title selects the
+/// default directory and identifies a resumable mix.
+pub fn title_from_url(input: &str) -> String {
+    let slug = input.rsplit('/').next().unwrap_or_default();
+    if slug.is_empty() {
+        return "Direct URL Tracklist".into();
+    }
+    let slug = slug.strip_suffix(".html").unwrap_or(slug);
+    let slug = slug.strip_suffix(".htm").unwrap_or(slug);
+    let mut title = String::new();
+    let mut start = true;
+    for ch in slug.replace(['-', '_'], " ").chars() {
+        if start {
+            title.extend(ch.to_uppercase());
+        } else {
+            title.push(ch);
+        }
+        start = if ch.is_ascii() {
+            !ch.is_ascii_alphanumeric()
+        } else {
+            ch.is_whitespace()
+        };
+    }
+    title
 }

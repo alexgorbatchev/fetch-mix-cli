@@ -1,11 +1,24 @@
 use crate::{CancellationToken, Error, Result, llm::Environment, releases, ui::Ui};
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
-pub const NAMES: [&str; 3] = ["fetch-track", "yt-dlp", "ffmpeg"];
+
 /// The managed tools. A global copy that satisfies the minimum version takes
 /// precedence over the managed one in `bin_dir`.
 pub struct Dependencies {
     pub manager: cli_deps::Manager,
-    pub track_release: Option<cli_deps::ReleaseChannel>,
+}
+/// The tools a batch operation changed, and what kept it from changing others.
+#[derive(Default)]
+pub struct Changes {
+    pub changed: Vec<String>,
+    pub error: Option<Error>,
+}
+impl Changes {
+    fn fail(&mut self, error: Error) {
+        self.error = Some(match self.error.take() {
+            None => error,
+            Some(first) => Error::Invalid(format!("{first}\n{error}")),
+        });
+    }
 }
 impl Dependencies {
     pub fn new(environment: &Environment) -> Result<Self> {
@@ -15,17 +28,15 @@ impl Dependencies {
             path: Some(path),
             ..Default::default()
         });
-        let release = releases::from_environment("FETCH_TRACK", environment)?;
-        let mut track = cli_deps::Dependency::new("fetch-track", "0.1.0");
-        track.install_url = "an explicitly configured Rust release source".into();
-        if let Some(source) = &release {
-            track.installer = Some(Arc::new(cli_deps::ReleaseInstaller {
-                client: source.client.clone(),
-                owner: source.owner.clone(),
-                repo: source.repository.clone(),
-                binary: "fetch-track".into(),
-            }));
-        }
+        let release = releases::from_environment("FETCH_TRACK", "fetch-track-cli", environment)?;
+        let mut track = cli_deps::Dependency::new("fetch-track", "1.4.0");
+        track.install_url = "https://github.com/alexgorbatchev/fetch-track-cli".into();
+        track.installer = Some(Arc::new(cli_deps::ReleaseInstaller {
+            client: release.client,
+            owner: release.owner,
+            repo: release.repository,
+            binary: "fetch-track".into(),
+        }));
         let mut youtube = cli_deps::Dependency::new("yt-dlp", "2024.08.01");
         youtube.install_url = "https://github.com/yt-dlp/yt-dlp#installation".into();
         youtube.installer = Some(Arc::new(cli_deps::YtDlpInstaller {
@@ -48,10 +59,7 @@ impl Dependencies {
             cache: Some(Arc::new(cli_deps::MemoryCache::default())),
             search_path: None,
         })?;
-        Ok(Self {
-            manager,
-            track_release: release,
-        })
+        Ok(Self { manager })
     }
     /// The satisfying global or managed executable for `name`.
     pub async fn executable(&self, name: &str, token: &CancellationToken) -> Result<PathBuf> {
@@ -62,75 +70,116 @@ impl Dependencies {
     pub async fn child_path(&self, token: &CancellationToken) -> Result<OsString> {
         Ok(self.manager.child_path(token).await?)
     }
-    pub async fn mutate(&self, name: &str, update: bool, token: &CancellationToken) -> Result<()> {
-        if name == "fetch-track" && self.track_release.is_none() {
-            return Err(Error::Unpublished("fetch-track".into()));
+    /// How to run `name` without requiring that every tool is satisfied, for
+    /// previews. Nothing is installed.
+    pub async fn preview(
+        &self,
+        name: &str,
+        token: &CancellationToken,
+    ) -> Result<(PathBuf, OsString)> {
+        let path = match self.child_path(token).await {
+            Ok(path) => path,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => {
+                cli_deps::managed_path(self.manager.bin_dir(), std::env::var_os("PATH").as_deref())?
+            }
+        };
+        match self.executable(name, token).await {
+            Ok(executable) => Ok((executable, path)),
+            Err(error) if error.is_cancelled() => Err(error),
+            Err(_) => Ok((name.into(), path)),
         }
-        if update {
-            self.manager.update(name, token).await?
-        } else {
-            self.manager.install(name, token).await?
-        }
-        Ok(())
     }
+    /// Installs or updates `names`, or every unsatisfied tool (install) or every
+    /// tool (update). A failure does not keep the others from changing.
+    pub async fn change(
+        &self,
+        names: &[String],
+        update: bool,
+        token: &CancellationToken,
+    ) -> Result<Changes> {
+        let mut changes = Changes::default();
+        if names.is_empty() {
+            let outcome = if update {
+                self.manager.update_all(token).await?
+            } else {
+                self.manager.install_unsatisfied(token).await?
+            };
+            changes.changed = outcome.completed;
+            for failure in outcome.failures {
+                changes.fail(Error::Invalid(format!(
+                    "{}: {}",
+                    failure.name, failure.error
+                )));
+            }
+            return Ok(changes);
+        }
+        for name in names {
+            let result = if update {
+                self.manager.update(name, token).await
+            } else {
+                self.manager.install(name, token).await
+            };
+            match result {
+                Ok(()) => changes.changed.push(name.clone()),
+                Err(cli_deps::Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => changes.fail(Error::Invalid(format!("{name}: {error}"))),
+            }
+        }
+        Ok(changes)
+    }
+    /// Makes sure every tool is usable, installing missing ones with consent.
+    /// Messages are diagnostics, so results stay machine-readable.
     pub async fn ensure(
         &self,
         auto_install: bool,
+        prompt: bool,
         ui: &Ui,
         token: &CancellationToken,
     ) -> Result<()> {
-        let missing = self
-            .manager
-            .verify(token)
-            .await?
-            .into_iter()
-            .filter(|r| !r.satisfied)
-            .collect::<Vec<_>>();
-        if missing.is_empty() {
+        let reports = self.manager.verify(token).await?;
+        let Some(missing) = unsatisfied(&reports) else {
             return Ok(());
-        }
-        for report in &missing {
-            ui.status("dependency", report.summary())?
-        }
-        let install = if auto_install {
+        };
+        let consent = if auto_install {
             true
-        } else if ui.mode == cli_command_kit::Mode::Agent {
+        } else if !prompt {
             false
         } else {
-            ui.line("Install missing dependencies into the managed directory? [y/N]")?;
+            ui.diagnostic(format!("Missing or outdated dependencies: {missing}"))?;
+            ui.diagnostic("Install them into the managed directory? [y/N]")?;
             matches!(
                 read_line(token).await?.trim().to_ascii_lowercase().as_str(),
                 "y" | "yes"
             )
         };
-        if !install {
-            return Err(cli_deps::Error::Unsatisfied(
-                missing
-                    .iter()
-                    .map(|r| r.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-            .into());
+        if !consent {
+            return Err(cli_deps::Error::Unsatisfied(missing).into());
         }
-        for report in missing {
-            self.mutate(&report.name, false, token).await?;
-            ui.status("installed", report.name)?
+        ui.diagnostic(format!("Installing dependencies: {missing}"))?;
+        let changes = self.change(&[], false, token).await?;
+        for name in &changes.changed {
+            ui.diagnostic(format!("installed: {name}"))?;
         }
-        let missing = self
-            .manager
-            .verify(token)
-            .await?
-            .into_iter()
-            .filter(|r| !r.satisfied)
-            .map(|r| r.summary())
-            .collect::<Vec<_>>();
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(cli_deps::Error::Unsatisfied(missing.join(", ")).into())
+        if let Some(error) = changes.error {
+            return Err(error);
+        }
+        // An installer can succeed without providing a satisfying version.
+        let reports = self.manager.verify(token).await?;
+        match unsatisfied(&reports) {
+            None => Ok(()),
+            Some(missing) => Err(cli_deps::Error::Unsatisfied(missing).into()),
         }
     }
+}
+/// Describes the unsatisfied tools, if any.
+pub fn unsatisfied(reports: &[cli_deps::DependencyReport]) -> Option<String> {
+    let missing = reports
+        .iter()
+        .filter(|report| !report.satisfied)
+        .map(cli_deps::DependencyReport::summary)
+        .collect::<Vec<_>>();
+    (!missing.is_empty()).then(|| missing.join(", "))
 }
 pub async fn read_line(token: &CancellationToken) -> Result<String> {
     if token.is_cancelled() {

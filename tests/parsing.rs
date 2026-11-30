@@ -25,6 +25,43 @@ fn real_tracklist_formats_and_skips() {
 }
 
 #[test]
+fn section_headings_numbers_and_unknown_names() {
+    let names = |text: &str| {
+        parser::parse(text)
+            .0
+            .into_iter()
+            .map(|track| track.raw_string)
+            .collect::<Vec<_>>()
+    };
+    // Deeper headings divide a section; its own level ends it.
+    assert_eq!(
+        names(
+            "Skip - This\n== Tracklist ==\n=== Part 1 ===\n# 808 State - Pacific\n# ID\n=== Part 2 ===\n# [010] 2 Bad Mice - Bombscare\n== Notes ==\nNot - A Track"
+        ),
+        ["808 State - Pacific", "2 Bad Mice - Bombscare"]
+    );
+    assert_eq!(
+        names("## Tracklist\n### Disc 1\n1. A - B\n### Disc 2\n# C - D\n## Links\nE - F"),
+        ["A - B", "C - D"]
+    );
+    assert_eq!(names("Tracklist\n---------\nA - B\n---\nC - D"), ["A - B"]);
+    assert_eq!(
+        names("### Tracklist\nA - B\nRelated mixes\nC - D"),
+        ["A - B"]
+    );
+    // Without a tracklist heading the whole page is read.
+    assert_eq!(names("A - B\n---\n## Part 2\nC - D"), ["A - B", "C - D"]);
+    assert_eq!(
+        names("1\\. A - B\\_C\n\\[05:00\\] D \\- E"),
+        ["A - B_C", "D - E"]
+    );
+    assert_eq!(
+        names("Artist - ?\n? - Title\nGroove Chronicles - Stone Cold?"),
+        ["Groove Chronicles - Stone Cold"]
+    );
+}
+
+#[test]
 fn cache_round_trip_corruption_atomicity_and_safe_names() {
     let dir = common::scratch();
     let cache = Cache::new(dir.path().join("cache"));

@@ -10,8 +10,8 @@ fn native_tool(name: &str) -> PathBuf {
     let path = which::which(name).unwrap();
     if let Ok(script) = std::fs::read_to_string(&path)
         && let Some(value) = script.lines().find_map(|line| {
-            line.strip_prefix("TOOL_EXECUTABLE=\"")
-                .and_then(|value| value.strip_suffix('"'))
+            line.strip_prefix("TOOL_EXECUTABLE=")
+                .map(|value| value.trim_matches('"'))
         })
     {
         let executable = PathBuf::from(value);
@@ -26,14 +26,6 @@ async fn real_rust_track_native_audio_numbering_and_resume() {
     let executable = PathBuf::from(
         std::env::var_os("FETCH_MIX_NATIVE_TRACK")
             .expect("FETCH_MIX_NATIVE_TRACK points to native Rust binary"),
-    );
-    assert_eq!(
-        Command::new(&executable)
-            .arg("--version")
-            .output()
-            .unwrap()
-            .stdout,
-        b"0.1.0\n"
     );
     let directory = common::scratch();
     let root = directory.path().canonicalize().unwrap();

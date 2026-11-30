@@ -74,6 +74,35 @@ pub fn track_fixture(directory: &std::path::Path) -> std::path::PathBuf {
     }
     file
 }
+/// The fetch-mix binary in agent mode without the caller's AI configuration.
+#[allow(dead_code)]
+pub fn command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fetch-mix"));
+    command.env("AGENT", "1");
+    for key in [
+        "OLLAMA_HOST",
+        "OLLAMA_URL",
+        "OLLAMA_MODEL",
+        "LITELLM_BASE_URL",
+        "LITELLM_URL",
+        "LITELLM_API_BASE",
+        "LITELLM_API_KEY",
+        "LITELLM_KEY",
+        "LITELLM_MODEL",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "FETCH_MIX_DEV",
+        "FETCH_MIX_PROGRESS_TARGET",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
 #[allow(dead_code)]
 pub fn archive(binary: &str, bytes: &[u8]) -> Vec<u8> {
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

@@ -1,7 +1,7 @@
 mod common;
 use fetch_mix_cli::{
     CancellationToken,
-    progress::{Event, Reporter, Server, Target},
+    progress::{Event, JobReporter, Reporter, Server, Target},
 };
 use tokio::io::AsyncWriteExt;
 
@@ -23,6 +23,137 @@ async fn shared_reporter_delivers_mix_schema_and_preserves_forwarded_timestamps(
     assert_eq!(value["timestamp"], "2026-10-14T16:34:00Z");
     let event = Event::default().stamped();
     assert!(chrono::DateTime::parse_from_rfc3339(&event.timestamp).is_ok());
+}
+
+/// Every event of a run shares a job, counts up, and reports overall completion
+/// that never decreases.
+#[tokio::test]
+async fn jobs_number_events_and_report_one_failure() {
+    use tokio::io::AsyncReadExt;
+    let (writer, mut reader) = tokio::io::duplex(1 << 16);
+    let job = JobReporter::new(Reporter::writer(writer));
+    let token = CancellationToken::new();
+    let percent = |kind: &str, percent: Option<f64>| {
+        let mut event = Event::new(kind, "download");
+        event.percent = percent;
+        event
+    };
+    for event in [
+        percent("progress", Some(40.0)),
+        percent("progress", Some(f64::NAN)),
+        percent("progress", Some(10.0)),
+        percent("progress", None),
+    ] {
+        job.emit(event, &token).await.unwrap();
+    }
+    // A downloader's own completion does not finish the mix.
+    let mut child = percent("complete", Some(50.0));
+    child.track = Some(serde_json::json!({"index":1}));
+    child.job_id = "child".into();
+    child.sequence = 99;
+    job.emit(child, &token).await.unwrap();
+    token.cancel();
+    assert!(
+        job.emit(percent("progress", None), &token).await.is_err(),
+        "a cancelled run stops reporting progress"
+    );
+    job.fail("cancelled").await;
+    job.fail("again").await;
+    drop(job);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).await.unwrap();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let percents: Vec<_> = events
+        .iter()
+        .map(|e| e["percent"].as_f64().unwrap())
+        .collect();
+    assert_eq!(percents, [40.0, 40.0, 40.0, 40.0, 50.0, 50.0]);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence"], index + 1);
+        assert_eq!(event["job_id"], events[0]["job_id"]);
+    }
+    assert!(!events[0]["job_id"].as_str().unwrap().is_empty());
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], "error");
+    assert_eq!(last["phase"], "download");
+    assert_eq!(last["error"], "cancelled");
+
+    let (writer, mut reader) = tokio::io::duplex(1 << 16);
+    let job = JobReporter::new(Reporter::writer(writer));
+    let token = CancellationToken::new();
+    job.emit(Event::new("complete", "complete"), &token)
+        .await
+        .unwrap();
+    job.fail("partial failure").await;
+    drop(job);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).await.unwrap();
+    let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(event["percent"], 100.0);
+}
+
+/// Everything a finished child sent arrives, even when neither the accept task
+/// nor the readers ran before `finish`.
+#[tokio::test(flavor = "current_thread")]
+async fn finish_returns_everything_sent_on_queued_and_accepted_connections() {
+    use std::io::Write;
+    const EVENTS: usize = 200;
+    let dir = common::scratch();
+    let token = CancellationToken::new();
+    for tcp in [false, true] {
+        let server = Server::start(dir.path(), tcp, &token).await.unwrap();
+        let mut peers: Vec<_> = (0..20).map(|_| connect(&server.target)).collect();
+        // Half of the connections are accepted, the rest stay queued.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        peers.extend((0..20).map(|_| connect(&server.target)));
+        for peer in &mut peers {
+            for _ in 0..EVENTS {
+                peer.write_all(b"{\"type\":\"progress\"}\n").unwrap();
+            }
+            // The last line of a killed child has no newline.
+            peer.write_all(b"{\"type\":\"complete\"}").unwrap();
+        }
+        drop(peers);
+        // A busy machine can delay every task past any wall-clock allowance.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let events = server.finish().await.unwrap();
+        assert_eq!(events.len(), 40 * (EVENTS + 1));
+    }
+}
+
+fn connect(target: &str) -> Box<dyn std::io::Write> {
+    if let Some(address) = target.strip_prefix("tcp://") {
+        return Box::new(std::net::TcpStream::connect(address).unwrap());
+    }
+    #[cfg(unix)]
+    {
+        let path = target.trim_start_matches("unix://");
+        Box::new(std::os::unix::net::UnixStream::connect(path).unwrap())
+    }
+    #[cfg(not(unix))]
+    {
+        unreachable!("non-Unix uses TCP")
+    }
+}
+
+/// A connection a grandchild keeps open delays the end only briefly.
+#[tokio::test]
+async fn an_open_connection_is_drained_for_a_bounded_time() {
+    use std::io::Write;
+    let dir = common::scratch();
+    let token = CancellationToken::new();
+    let server = Server::start(dir.path(), true, &token).await.unwrap();
+    let mut open = connect(&server.target);
+    open.write_all(b"{\"type\":\"progress\"}\n").unwrap();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(5), server.finish())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    drop(open);
 }
 
 #[tokio::test]

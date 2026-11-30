@@ -1,32 +1,14 @@
 mod common;
+use common::command;
+#[cfg(unix)]
 use std::process::Command;
-fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fetch-mix"));
-    command.env("AGENT", "1");
-    for key in [
-        "OLLAMA_HOST",
-        "OLLAMA_URL",
-        "LITELLM_BASE_URL",
-        "LITELLM_URL",
-        "LITELLM_API_BASE",
-        "LITELLM_API_KEY",
-        "LITELLM_KEY",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "GEMINI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENROUTER_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "GROQ_API_KEY",
-    ] {
-        command.env_remove(key);
-    }
-    command
-}
 #[test]
 fn metadata_validation_and_real_web_dry_run() {
     let output = command().arg("--version").output().unwrap();
-    assert_eq!(output.stdout, b"0.1.0\n");
+    assert_eq!(
+        output.stdout,
+        concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
     for path in [
         vec!["--help"],
         vec!["ai", "--help"],
@@ -52,9 +34,8 @@ fn metadata_validation_and_real_web_dry_run() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
-    let output = command().arg("upgrade").output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unpublished"));
+    let help = command().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("FETCH_MIX_PROGRESS_TARGET"));
     let output = command().args(["ai", "list"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 9);
     let output = command()
@@ -146,16 +127,13 @@ fn native_dependencies_web_download_cached_youtube_and_provider_inspection() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 3);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fetch-track: ok (version 2026.10.14, min 1.4.0)\nyt-dlp: ok (version 2026.10.14, min 2024.08.01)\nffmpeg: ok (version 2026.10.14, min 4.4)\nstatus: ok\n"
+    );
     let output = run().args(["deps", "install"]).output().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("satisfied"));
-    let output = run()
-        .args(["dependencies", "install", "fetch-track"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unpublished"));
+    assert_eq!(output.stdout, b"status: satisfied\n");
     for name in [
         "ollama",
         "litellm",
@@ -214,11 +192,17 @@ fn native_dependencies_web_download_cached_youtube_and_provider_inspection() {
     );
     let last = events.last().unwrap();
     assert_eq!(last["summary"]["downloaded"], 1);
-    assert!(
-        last["summary"]["target_dir"]
-            .as_str()
-            .unwrap()
-            .starts_with("~/")
+    assert_eq!(
+        last["summary"]["target_dir"],
+        directory.join("mix").to_str().unwrap()
+    );
+    let done = events
+        .iter()
+        .find(|e| e["type"] == "track_complete")
+        .unwrap();
+    assert_eq!(
+        done["result"]["path"],
+        directory.join("mix/01 - chosen.flac").to_str().unwrap()
     );
     assert!(directory.join("mix/01 - chosen.flac").exists());
     std::fs::create_dir_all(directory.join(".tmp")).unwrap();
@@ -234,7 +218,14 @@ fn native_dependencies_web_download_cached_youtube_and_provider_inspection() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Cached"));
-    for args in [vec![], vec!["youtube"], vec!["ai"], vec!["ai", "inspect"]] {
+    for args in [
+        vec![],
+        vec!["youtube"],
+        vec!["ai"],
+        vec!["ai", "inspect"],
+        vec!["self"],
+        vec!["--json", "self"],
+    ] {
         assert!(run().args(args).output().unwrap().status.success())
     }
 }
@@ -260,7 +251,7 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
         "fetch-track",
         &std::fs::read(common::track_fixture(directory.as_ref())).unwrap(),
     );
-    let mix_archive = common::archive("fetch-mix", b"#!/bin/sh\nprintf '0.2.0\\n'\n");
+    let mix_archive = common::archive("fetch-mix", b"#!/bin/sh\nprintf '9.0.0\\n'\n");
     let server = common::Http::new(move |request| {
         let path = request.url().to_owned();
         if path.ends_with("/latest") {
@@ -274,7 +265,7 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
                     tiny_http::Response::empty(302).with_header(
                         tiny_http::Header::from_bytes(
                             "Location",
-                            format!("/owner/{repo}/releases/tag/v0.2.0"),
+                            format!("/owner/{repo}/releases/tag/v9.0.0"),
                         )
                         .unwrap(),
                     ),
@@ -312,7 +303,10 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
     };
     let output = run().args(["deps", "verify"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("FAIL"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fetch-track: missing\nyt-dlp: ok (version 2026.10.14, min 2024.08.01)\nffmpeg: ok (version 2026.10.14, min 4.4)\nstatus: error\n"
+    );
     let output = run().arg(format!("{}/set", server.url)).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsatisfied"));
@@ -326,7 +320,7 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("installed: fetch-track"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("installed: fetch-track"));
     for args in [
         vec!["deps", "update", "fetch-track"],
         vec!["deps", "update"],
@@ -342,7 +336,7 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
     let copy = directory.join("fetch-mix");
     std::fs::copy(env!("CARGO_BIN_EXE_fetch-mix"), &copy).unwrap();
     let output = Command::new(&copy)
-        .arg("upgrade")
+        .args(["self", "upgrade"])
         .env("AGENT", "1")
         .env("FETCH_MIX_RUST_RELEASE_BASE_URL", &server.url)
         .env("FETCH_MIX_RUST_RELEASE_OWNER", "owner")
@@ -354,6 +348,7 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(output.stdout, b"OK: upgraded fetch-mix to 9.0.0\n");
     assert!(std::fs::read(&copy).unwrap().starts_with(b"#!/bin/sh"));
     assert_eq!(
         Command::new(&copy)
@@ -361,14 +356,14 @@ fn native_configured_release_install_ensure_update_and_self_replace() {
             .output()
             .unwrap()
             .stdout,
-        b"0.2.0\n"
+        b"9.0.0\n"
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn pending_human_prompt_cancels_without_stdin_or_installation() {
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let directory = common::scratch();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_fetch-mix"));
     command
@@ -383,7 +378,7 @@ async fn pending_human_prompt_cancels_without_stdin_or_installation() {
         .kill_on_drop(true);
     let mut child = command.spawn().unwrap();
     let input = child.stdin.take().unwrap();
-    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut output = tokio::io::BufReader::new(child.stderr.take().unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let mut line = String::new();
@@ -399,24 +394,21 @@ async fn pending_human_prompt_cancels_without_stdin_or_installation() {
         unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
         0
     );
+    let mut stderr = String::new();
+    output.read_to_string(&mut stderr).await.unwrap();
     let output = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
     drop(input);
     assert_eq!(output.status.code(), Some(130));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr)
-            .matches("[ERROR]")
-            .count(),
-        1
-    );
+    assert_eq!(stderr.matches("[ERROR]").count(), 1);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn declined_human_prompt_installs_nothing_and_names_missing_tools() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let directory = common::scratch();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fetch-mix"))
         .arg("http://127.0.0.1:1/set")
@@ -431,7 +423,7 @@ async fn declined_human_prompt_installs_nothing_and_names_missing_tools() {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut output = tokio::io::BufReader::new(child.stderr.take().unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let mut line = String::new();
@@ -445,14 +437,15 @@ async fn declined_human_prompt_installs_nothing_and_names_missing_tools() {
     .unwrap();
     input.write_all(b"n\n").await.unwrap();
     drop(input);
+    let mut stderr = String::new();
+    output.read_to_string(&mut stderr).await.unwrap();
     let output = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("unsatisfied: fetch-track, yt-dlp, ffmpeg"),
+        stderr.contains("unsatisfied: fetch-track (not installed, required >= 1.4.0), yt-dlp"),
         "{stderr}"
     );
     let managed = directory.path().join("data/fetch-mix/bin");
@@ -484,9 +477,8 @@ fn auto_install_fails_when_the_installed_tool_remains_unsatisfied() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stdout.contains("installed: ffmpeg"), "{stdout}");
+    assert!(stderr.contains("installed: ffmpeg"), "{stderr}");
     assert!(
         stderr.contains("dependencies are unsatisfied: ffmpeg"),
         "{stderr}"

@@ -33,12 +33,19 @@ async fn dry_run_has_no_files_and_resume_validates_identity() {
             .is_err()
     );
     assert!(Manifest::load_or_create(&target, "Other", &options.tracks, &[]).is_err());
-    assert_eq!(fetch_mix_cli::download::sanitize(".."), "Downloaded DJ Set");
+    let named = DownloadOptions {
+        output: Some(".".into()),
+        ..options
+    };
+    assert_eq!(
+        fetch_mix_cli::download::target_dir(&named),
+        std::path::Path::new("Downloaded DJ Set")
+    );
 }
 
 #[tokio::test]
 async fn actual_progress_stream_preserves_result_metrics_and_context() {
-    use fetch_mix_cli::progress::{Reporter, Server, Target};
+    use fetch_mix_cli::progress::{JobReporter, Reporter, Server, Target};
     let directory = common::scratch();
     let token = CancellationToken::new();
     let mut server = Server::start(directory.path(), true, &token).await.unwrap();
@@ -49,7 +56,7 @@ async fn actual_progress_stream_preserves_result_metrics_and_context() {
         title: "Native mix".into(),
         tracks: vec![Track::new("Artist", "Title", "1:23")],
         output: Some(directory.path().join("output")),
-        reporter: Some(reporter),
+        reporter: Some(JobReporter::new(reporter)),
         executable: common::track_fixture(directory.as_ref()),
         force_tcp: true,
         skip_metadata: true,
@@ -100,7 +107,7 @@ async fn child_artifact_numbering_playlist_resume_and_partial_failure() {
     use std::os::unix::fs::PermissionsExt;
     let dir = common::scratch();
     let script = dir.path().join("fetch-track");
-    std::fs::write(&script,"#!/bin/sh\ncase \"$1\" in *Fail*) printf 'ERROR: fixture failure\\n' >&2; exit 1;; esac\nprintf audio > \"$3/Artist - Song.flac\"\n").unwrap();
+    std::fs::write(&script,"#!/bin/sh\nfor query; do :; done\ncase \"$query\" in *Fail*) printf 'ERROR: fixture failure\\n' >&2; exit 1;; esac\nprintf audio > \"$2/Artist - Song.flac\"\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let target = dir.path().join("mix");
     let mut options = DownloadOptions {
@@ -126,6 +133,11 @@ async fn child_artifact_numbering_playlist_resume_and_partial_failure() {
     assert!(manifest.tracks[1].error.contains("fixture failure"));
     let playlist = std::fs::read_to_string(target.join("playlist.m3u")).unwrap();
     assert!(playlist.contains("01 - Artist - Song.flac"));
+    assert!(playlist.contains("02 - Fail - Song"));
+    assert_eq!(
+        error.to_string(),
+        "1 of 2 tracks failed to download; rerun the same set to retry failed tracks"
+    );
     options.tracks[1] = Track::new("Fail", "Song", "");
     std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
     let error = download(&options, &ui, &CancellationToken::new())
@@ -135,7 +147,7 @@ async fn child_artifact_numbering_playlist_resume_and_partial_failure() {
         error,
         fetch_mix_cli::Error::Partial { failed: 1, .. }
     ));
-    std::fs::write(&script, "#!/bin/sh\nprintf audio > \"$3/Second.m4a\"\n").unwrap();
+    std::fs::write(&script, "#!/bin/sh\nprintf audio > \"$2/Second.m4a\"\n").unwrap();
     download(&options, &ui, &CancellationToken::new())
         .await
         .unwrap();
@@ -231,7 +243,7 @@ fn exited(pid: &std::path::Path) -> bool {
 #[cfg(unix)]
 #[tokio::test]
 async fn cancellation_waits_for_a_lingering_downloader() {
-    use fetch_mix_cli::progress::{Reporter, Server, Target};
+    use fetch_mix_cli::progress::{JobReporter, Reporter, Server, Target};
     let directory = common::scratch();
     let (script, pid) = lingering_downloader(directory.path());
     let token = CancellationToken::new();
@@ -244,7 +256,7 @@ async fn cancellation_waits_for_a_lingering_downloader() {
         title: "Lingering mix".into(),
         tracks: vec![Track::new("Artist", "Title", "")],
         output: Some(directory.path().join("output")),
-        reporter: Some(reporter),
+        reporter: Some(JobReporter::new(reporter)),
         executable: script,
         force_tcp: true,
         delay: std::time::Duration::ZERO,
@@ -275,7 +287,7 @@ async fn cancellation_waits_for_a_lingering_downloader() {
 #[cfg(unix)]
 #[tokio::test]
 async fn forwarding_failure_terminates_the_downloader_before_returning() {
-    use fetch_mix_cli::progress::{Reporter, Server, Target};
+    use fetch_mix_cli::progress::{JobReporter, Reporter, Server, Target};
     let directory = common::scratch();
     let (script, pid) = lingering_downloader(directory.path());
     let token = CancellationToken::new();
@@ -288,7 +300,7 @@ async fn forwarding_failure_terminates_the_downloader_before_returning() {
         title: "Lingering mix".into(),
         tracks: vec![Track::new("Artist", "Title", "")],
         output: Some(directory.path().join("output")),
-        reporter: Some(reporter),
+        reporter: Some(JobReporter::new(reporter)),
         executable: script,
         force_tcp: true,
         delay: std::time::Duration::ZERO,

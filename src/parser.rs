@@ -3,7 +3,9 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 struct Patterns {
+    escape: Regex,
     header: Regex,
+    name: Regex,
     end: Regex,
     links: Regex,
     brackets: Regex,
@@ -18,39 +20,81 @@ struct Patterns {
 static RX: LazyLock<Patterns> = LazyLock::new(|| {
     let rx = |s| Regex::new(s).expect("checked parser expression");
     Patterns {
+        escape: rx(r"\\([[:punct:]])"),
         header: rx(r"(?i)^(?:[=#]+\s*)?tracklist"),
-        end: rx(r"(?i)^(?:---|===|related mixes|comments|similar sets|#+\s+[A-Za-z])"),
+        name: rx(r"(?i)^(?:[=#]+\s*)?(?:related mixes|comments|similar sets)"),
+        end: rx(r"(?i)^(?:---|===|#+\s+[A-Za-z])"),
         links: rx(r"\\?\[([^\]]+)\\?\]\([^)]+\)"),
         brackets: rx(r"\\?[\[{].*?\\?[\]}]"),
         label: rx(r"(?i)^(?:intro\s*:\s*|outro\s*:\s*|track\s*\d+\s*:\s*)"),
         play: rx(r"▶\s*\d{1,2}:\d{2}\s*$"),
         timestamp: rx(r"^(?:\d{1,2}:\d{2}(?::\d{2})?|\[\d{1,2}:\d{2}(?::\d{2})?\])"),
-        list: rx(r"^(?:(?:\d+[.\s\-]+|\*|-|#)\s*)+"),
-        trim: rx(r#"^[\s_"*▶•–—\-:]+|[\s_"*▶•–—\-:]+$"#),
+        list: rx(r"^(?:\d+[.\s\-]+\s+|[*\-]\s+|#\s*)+"),
+        // A trailing question mark marks an uncertain identification.
+        trim: rx(r#"^[\s_"?*▶•–—\-:]+|[\s_"?*▶•–—\-:]+$"#),
         whitespace: rx(r"\s+"),
         dash: rx(r"\s+[-‒–—―]\s+"),
     }
 });
+/// The markup of the heading that opens a tracklist section.
+#[derive(Clone, Copy)]
+enum Section {
+    /// `== Tracklist ==`, where `#` lines are numbered list items.
+    Wiki(usize),
+    /// `## Tracklist`.
+    Markdown(usize),
+    /// `Tracklist`, with or without an underline.
+    Plain,
+}
+impl Section {
+    fn open(line: &str) -> Option<Self> {
+        RX.header
+            .is_match(line)
+            .then(|| match line.chars().next()? {
+                '=' => Some(Self::Wiki(level(line, '='))),
+                '#' => Some(Self::Markdown(level(line, '#'))),
+                _ => Some(Self::Plain),
+            })
+            .flatten()
+    }
+    /// Whether `line` starts what follows the section. Deeper headings divide
+    /// the section itself.
+    fn ends(self, line: &str) -> bool {
+        if RX.name.is_match(line) {
+            return true;
+        }
+        // A single list marker belongs to a track, not a section heading.
+        let track = line.starts_with("# ") && RX.dash.is_match(line);
+        match self {
+            Self::Wiki(depth) => (2..=depth).contains(&level(line, '=')),
+            Self::Markdown(depth) if line.starts_with('#') => !track && level(line, '#') <= depth,
+            Self::Markdown(_) | Self::Plain => !track && RX.end.is_match(line),
+        }
+    }
+}
+fn level(line: &str, marker: char) -> usize {
+    line.chars().take_while(|c| *c == marker).count()
+}
 pub fn parse(content: &str) -> (Vec<Track>, Vec<SkippedItem>) {
     let mut tracks = Vec::new();
     let mut skipped = Vec::new();
-    let section = content.lines().any(|l| RX.header.is_match(l.trim()));
-    let mut inside = !section;
+    let sectioned = content.lines().any(|l| RX.header.is_match(l.trim()));
+    let mut section = None;
     for line in content.lines() {
-        let mut text = line.trim().to_owned();
-        if RX.header.is_match(&text) {
-            inside = true;
+        // Pages converted to Markdown escape their punctuation.
+        let mut text = RX.escape.replace_all(line.trim(), "$1").into_owned();
+        if let Some(opened) = Section::open(&text) {
+            section = Some(opened);
             continue;
         }
-        if !inside {
-            continue;
-        }
-        // A single wiki list marker belongs to a track, not a section heading.
-        if RX.end.is_match(&text) && !(text.starts_with("# ") && RX.dash.is_match(&text)) {
-            if !tracks.is_empty() {
-                break;
+        if sectioned {
+            let Some(section) = section else { continue };
+            if section.ends(&text) {
+                if !tracks.is_empty() {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
         text = RX.list.replace(&text, "").into_owned();
         let timestamp = RX

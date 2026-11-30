@@ -5,7 +5,8 @@ use fetch_mix_cli::cli;
 fn usage_guide_tracks_live_commands_and_options() {
     let guide = std::fs::read_to_string("skills/fetch-mix/SKILL.md").unwrap();
     let setup = std::fs::read_to_string("skills/fetch-mix/references/setup.md").unwrap();
-    let combined = format!("{guide}\n{setup}");
+    let progress = std::fs::read_to_string("skills/fetch-mix/references/progress.md").unwrap();
+    let combined = format!("{guide}\n{setup}\n{progress}");
     let omissions = cli_command_kit::skill_omissions(
         &cli::command(Mode::Agent),
         &cli::help_options(),

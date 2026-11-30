@@ -18,8 +18,6 @@ pub use tokio_util::sync::CancellationToken;
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
-    #[error("Rust releases are unpublished; configure an explicit Rust release source for {0}")]
-    Unpublished(String),
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -29,13 +27,45 @@ pub enum Error {
     #[error(transparent)]
     Http(#[from] reqwest::Error),
     #[error(transparent)]
-    Dependencies(#[from] cli_deps::Error),
+    Dependencies(cli_deps::Error),
     #[error("AI extraction failed: {0}")]
     Llm(#[from] genai::Error),
-    #[error("{failed} of {total} tracks failed; inspect mix_manifest.json before retrying")]
-    Partial { failed: usize, total: usize },
+    /// Every track was attempted, but the mix is incomplete.
+    #[error("{}", incomplete(*failed, *total, playlist.as_deref()))]
+    Partial {
+        failed: usize,
+        total: usize,
+        playlist: Option<String>,
+    },
+    /// The JSON result already describes this failure.
+    #[error(transparent)]
+    Reported(Box<Error>),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Reported(error) => error.is_cancelled(),
+            _ => false,
+        }
+    }
+}
+
+fn incomplete(failed: usize, total: usize, playlist: Option<&str>) -> String {
+    let tracks = (failed > 0).then(|| {
+        format!(
+            "{failed} of {total} tracks failed to download; rerun the same set to retry failed tracks"
+        )
+    });
+    playlist
+        .map(|error| format!("generating playlist: {error}"))
+        .into_iter()
+        .chain(tracks)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub async fn cancellable<T>(
     token: &CancellationToken,
@@ -44,6 +74,14 @@ pub async fn cancellable<T>(
     tokio::select! { biased; _ = token.cancelled() => Err(Error::Cancelled), value = future => value }
 }
 
+impl From<cli_deps::Error> for Error {
+    fn from(error: cli_deps::Error) -> Self {
+        match error {
+            cli_deps::Error::Cancelled => Self::Cancelled,
+            error => Self::Dependencies(error),
+        }
+    }
+}
 impl From<cli_event_stream::Error> for Error {
     fn from(error: cli_event_stream::Error) -> Self {
         match error {

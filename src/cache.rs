@@ -52,7 +52,10 @@ impl Cache {
         }
     }
     pub fn hash(input: &str) -> String {
-        format!("{:x}", Sha256::digest(input.as_bytes()))[..16].to_owned()
+        Sha256::digest(input.as_bytes())[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -2,26 +2,27 @@ use crate::{
     CancellationToken, Error, Result,
     cache::Cache,
     llm::Llm,
-    model::{SkippedItem, Track},
+    model::{SkippedItem, Track, nullable},
+    process,
 };
-use cli_deps::CommandRunner;
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsStr, path::Path};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Comment {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub like_count: i64,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Video {
+    #[serde(default, deserialize_with = "nullable")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub comments: Vec<Comment>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,9 +31,14 @@ pub struct CachedTracks {
     pub video_id: String,
     pub video_title: String,
     pub tracks: Vec<Track>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub skipped_items: Vec<SkippedItem>,
 }
+/// The video a YouTube URL, with or without its scheme, or a bare ID names.
 pub fn video_id(input: &str) -> Option<String> {
     let valid = |s: &str| {
         s.len() == 11
@@ -43,21 +49,28 @@ pub fn video_id(input: &str) -> Option<String> {
     if valid(input) {
         return Some(input.into());
     }
-    let url = reqwest::Url::parse(input).ok()?;
-    let id = match url.host_str()? {
-        "youtu.be" => url.path().trim_start_matches('/').to_owned(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" => {
-            if url.path() == "/watch" {
-                url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned()
-            } else {
-                let mut parts = url.path().trim_matches('/').split('/');
-                if !matches!(parts.next()?, "shorts" | "embed" | "v" | "e") {
+    let url = if input.contains("://") {
+        reqwest::Url::parse(input)
+    } else {
+        reqwest::Url::parse(&format!("https://{input}"))
+    }
+    .ok()?;
+    let host = url.host_str()?;
+    let id = if matches!(host, "youtu.be" | "www.youtu.be") {
+        url.path_segments()?.next()?.to_owned()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        match url.query_pairs().find(|(key, _)| key == "v") {
+            Some((_, id)) => id.into_owned(),
+            None => {
+                let mut parts = url.path_segments()?;
+                if !matches!(parts.next()?, "shorts" | "embed" | "live" | "v" | "e") {
                     return None;
                 }
                 parts.next()?.into()
             }
         }
-        _ => return None,
+    } else {
+        return None;
     };
     valid(&id).then_some(id)
 }
@@ -83,7 +96,7 @@ pub async fn process(
     executable: &Path,
     path: Option<&OsStr>,
     cache: Option<&Cache>,
-    llm: Option<&Llm>,
+    llm: Result<&Llm>,
     token: &CancellationToken,
 ) -> Result<CachedTracks> {
     if token.is_cancelled() {
@@ -117,23 +130,23 @@ pub async fn process(
         .into_iter()
         .chain([format!("https://www.youtube.com/watch?v={id}")])
         .collect::<Vec<_>>();
-        let runner = cli_deps::ProcessRunner {
-            path: path.map(OsStr::to_owned),
-            ..Default::default()
-        };
-        let stdout = match runner.run(executable.as_os_str(), &args, token).await {
-            Ok(stdout) => stdout,
-            Err(cli_deps::Error::Cancelled) => return Err(Error::Cancelled),
-            Err(cli_deps::Error::Command { stderr, .. }) => {
-                return Err(Error::Invalid(format!(
-                    "yt-dlp comment extraction failed: {stderr}"
-                )));
+        let grace = cli_deps::DEFAULT_TERMINATION_GRACE;
+        let output =
+            process::capture_with(executable, &args, path, grace, token, |_, _| Ok(())).await?;
+        if !output.status.success() {
+            let mut problem = cli_deps::sanitize_stderr(&String::from_utf8_lossy(&output.stderr));
+            if problem.is_empty() {
+                problem = output.status.to_string();
             }
-            Err(error) => return Err(error.into()),
-        };
-        let info: Video = serde_json::from_slice(&stdout)?;
+            return Err(Error::Invalid(format!(
+                "yt-dlp comment extraction failed: {problem}"
+            )));
+        }
+        let info: Video = serde_json::from_slice(&output.stdout)
+            .map_err(|e| Error::Invalid(format!("failed to parse yt-dlp JSON output: {e}")))?;
         if let Some(cache) = cache {
-            cache.put(&comment_key, &info)?
+            // An unwritable cache only costs a later run its reuse.
+            let _ = cache.put(&comment_key, &info);
         }
         info
     };
@@ -143,10 +156,7 @@ pub async fn process(
             "no comments found that look like a tracklist".into(),
         ));
     }
-    let llm = llm.ok_or_else(|| {
-        Error::Invalid("YouTube comment extraction requires a configured AI provider".into())
-    })?;
-    let extraction = llm
+    let extraction = llm?
         .extract_comments(&serde_json::to_value(candidates)?, token)
         .await?;
     if !extraction.found || extraction.tracks.is_empty() {
@@ -161,7 +171,7 @@ pub async fn process(
         skipped_items: extraction.skipped_items,
     };
     if let Some(cache) = cache {
-        cache.put(&key, &result)?
+        let _ = cache.put(&key, &result);
     }
     Ok(result)
 }

@@ -15,7 +15,7 @@ async fn search_raw_scrape_mirrors_cache_and_cancellation() {
             assert!(url.contains("srsearch="));
             common::json(
                 request,
-                json!({"query":{"search":[{"title":"Bicep - Essential Mix"}]}}),
+                json!({"query":{"search":[{"title":"Bicep - Essential Mix (R&B, 1/2)"}]}}),
             );
         } else if url.starts_with("/mirror") {
             common::json(
@@ -54,7 +54,11 @@ async fn search_raw_scrape_mirrors_cache_and_cancellation() {
         )
         .await
         .unwrap();
-    assert_eq!(found[0].title, "Bicep - Essential Mix");
+    assert_eq!(found[0].title, "Bicep - Essential Mix (R&B, 1/2)");
+    assert_eq!(
+        found[0].url.rsplit('/').next().unwrap(),
+        "Bicep_-_Essential_Mix_%28R&B%2C_1%2F2%29"
+    );
     let mirrors = discovery.mirrors("Polo & Pan", &token).await.unwrap();
     assert_eq!(mirrors[0].title, "Polo & Pan");
     let dir = common::scratch();
@@ -85,6 +89,53 @@ async fn search_raw_scrape_mirrors_cache_and_cancellation() {
     );
     token.cancel();
     assert!(discovery.search("query", &token).await.is_err());
+}
+
+#[test]
+fn addresses_become_titles_searches_and_direct_reads() {
+    use fetch_mix_cli::web::{is_direct, search_query, title_from_url};
+    for (url, title) in [
+        ("https://example.org/my-great_set.html", "My Great Set"),
+        ("https://example.org/a/live-(pa)", "Live (Pa)"),
+        ("https://example.org/été-42nd", "Été 42nd"),
+        ("https://example.org/a/", "Direct URL Tracklist"),
+    ] {
+        assert_eq!(title_from_url(url), title);
+    }
+    for url in [
+        "https://www.1001tracklists.com/tracklist/1/some-set.html",
+        "1001tracklists.com/tracklist/1/some-set.html",
+    ] {
+        assert!(!is_direct(url));
+        assert_eq!(search_query(url), "some set");
+    }
+    assert!(is_direct("https://example.org/set"));
+    assert!(!is_direct("Bicep Essential Mix"));
+    assert_eq!(search_query("Bicep Essential Mix"), "Bicep Essential Mix");
+}
+
+/// Ollama is reached through its native API, below the server root.
+#[tokio::test]
+async fn ollama_addresses_reach_the_native_api() {
+    let server = common::Http::new(|request| {
+        assert_eq!(request.url(), "/api/chat");
+        common::json(
+            request,
+            json!({"model":"llama3.2","done":true,"message":{"role":"assistant","content":"{\"found\":true,\"tracks\":[{\"artist\":\"A\",\"title\":\"B\"}]}"}}),
+        );
+    });
+    let host = server.url.trim_start_matches("http://").to_owned();
+    for address in [server.url.clone(), format!("{}/v1/", server.url), host] {
+        let env: Environment = [("OLLAMA_HOST".into(), address)].into();
+        let llm = Llm::new(ProviderConfig::resolve("auto", "", &env).unwrap())
+            .await
+            .unwrap();
+        let extraction = llm
+            .extract_content("content", "title", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(extraction.tracks[0].raw_string, "A - B");
+    }
 }
 
 #[tokio::test]

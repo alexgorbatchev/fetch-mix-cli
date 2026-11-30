@@ -1,4 +1,4 @@
-use fetch_mix_cli::{CancellationToken, Error, cli, llm::Environment};
+use fetch_mix_cli::{CancellationToken, cli, llm::Environment, process};
 #[tokio::main]
 async fn main() {
     let mode = cli_command_kit::Mode::from_env();
@@ -24,20 +24,22 @@ async fn main() {
             tokio::select! {_=interrupt.recv()=>{},_=terminate.recv()=>{}}
             signals.cancel();
             tokio::select! {_=interrupt.recv()=>{},_=terminate.recv()=>{}}
-            std::process::exit(130);
         }
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
             signals.cancel();
             let _ = tokio::signal::ctrl_c().await;
-            std::process::exit(130);
         }
+        process::kill_running();
+        std::process::exit(130);
     });
     if let Err(error) = cli::execute(
         &matches,
         mode,
-        &std::env::vars().collect::<Environment>(),
+        &std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect::<Environment>(),
         &token,
         fetch_mix_cli::web::Endpoints::default(),
     )
@@ -52,11 +54,7 @@ async fn main() {
             },
             fetch_mix_cli::ui::Ui::fold_text(&error.to_string())
         );
-        let code = if token.is_cancelled()
-            || matches!(
-                error,
-                Error::Cancelled | Error::Dependencies(cli_deps::Error::Cancelled)
-            ) {
+        let code = if token.is_cancelled() || error.is_cancelled() {
             130
         } else {
             1

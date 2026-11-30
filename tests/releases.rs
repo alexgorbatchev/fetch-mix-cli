@@ -42,9 +42,7 @@ async fn explicit_release_source_installs_native_archive_and_updates_atomically(
         ("FETCH_MIX_RUST_RELEASE_OWNER".into(), "owner".into()),
         ("FETCH_MIX_RUST_RELEASE_REPO".into(), "rust-mix".into()),
     ]);
-    let source = releases::from_environment("FETCH_MIX", &env)
-        .unwrap()
-        .unwrap();
+    let source = releases::from_environment("FETCH_MIX", "fetch-mix-cli", &env).unwrap();
     let token = CancellationToken::new();
     let target = dir.path().join("fetch-mix");
     std::fs::write(&target, "old").unwrap();
@@ -84,21 +82,21 @@ async fn explicit_release_source_installs_native_archive_and_updates_atomically(
             .await,
         Err(cli_deps::Error::Cancelled)
     ));
-    assert!(
-        releases::from_environment("FETCH_MIX", &Environment::new())
-            .unwrap()
-            .is_none()
-    );
+    let canonical =
+        releases::from_environment("FETCH_MIX", "fetch-mix-cli", &Environment::new()).unwrap();
+    assert_eq!(canonical.owner, "alexgorbatchev");
+    assert_eq!(canonical.repository, "fetch-mix-cli");
+    assert!(format!("{:?}", canonical.client).contains("github.com"));
     let mut bad = env.clone();
     bad.remove("FETCH_MIX_RUST_RELEASE_REPO");
-    assert!(releases::from_environment("FETCH_MIX", &bad).is_err());
+    assert!(releases::from_environment("FETCH_MIX", "fetch-mix-cli", &bad).is_err());
     bad = env.clone();
     bad.insert(
         "FETCH_MIX_RUST_RELEASE_BASE_URL".into(),
         "http://example.org".into(),
     );
-    assert!(releases::from_environment("FETCH_MIX", &bad).is_err());
+    assert!(releases::from_environment("FETCH_MIX", "fetch-mix-cli", &bad).is_err());
     bad = env;
     bad.insert("FETCH_MIX_RUST_RELEASE_OWNER".into(), "../bad".into());
-    assert!(releases::from_environment("FETCH_MIX", &bad).is_err());
+    assert!(releases::from_environment("FETCH_MIX", "fetch-mix-cli", &bad).is_err());
 }

@@ -96,13 +96,29 @@ pub fn configured(provider: &Provider, env: &Environment) -> bool {
         .iter()
         .any(|key| env.get(*key).is_some_and(|v| !v.trim().is_empty()))
 }
-pub fn provider_id(value: &str) -> std::result::Result<String, String> {
-    let value = value.trim().to_lowercase();
+/// Finds a provider by ID or display name.
+pub fn find(value: &str) -> Result<&'static Provider> {
+    let name = value.trim().to_lowercase();
     providers()
         .iter()
-        .find(|p| p.id == value || p.name.to_lowercase() == value)
-        .map(|p| p.id.to_owned())
-        .ok_or_else(|| format!("unknown AI provider: {value}"))
+        .find(|p| p.id == name || p.name.to_lowercase() == name)
+        .ok_or_else(|| Error::Invalid(unknown_provider(value)))
+}
+fn unknown_provider(value: &str) -> String {
+    let supported = providers().iter().map(|p| p.id).collect::<Vec<_>>();
+    format!(
+        "unknown AI provider {value:?} (supported: {})",
+        supported.join(", ")
+    )
+}
+/// Rejects a `--llm-provider` value that names no provider.
+pub fn validate(requested: &str) -> Result<()> {
+    let name = requested.trim().to_lowercase();
+    if name.is_empty() || name == "auto" || providers().iter().any(|p| p.id == name) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(unknown_provider(requested)))
+    }
 }
 pub fn default_model(provider: &Provider, env: &Environment) -> String {
     let key = match provider.id {
@@ -120,19 +136,21 @@ pub struct ProviderStatus {
     pub provider: Provider,
     pub model: String,
     pub status: &'static str,
+    pub active: bool,
+    pub default: bool,
 }
 pub fn statuses(env: &Environment) -> Vec<ProviderStatus> {
     let mut found = false;
     providers()
         .iter()
         .map(|provider| {
-            let status = if configured(provider, env) {
-                if found {
-                    "Detected"
-                } else {
-                    found = true;
-                    "WILL BE USED"
-                }
+            let active = configured(provider, env);
+            let default = active && !found;
+            found |= active;
+            let status = if default {
+                "WILL BE USED"
+            } else if active {
+                "Detected"
             } else {
                 match provider.id {
                     "ollama" => "Not Detected (default: http://localhost:11434)",
@@ -144,6 +162,8 @@ pub fn statuses(env: &Environment) -> Vec<ProviderStatus> {
                 provider: *provider,
                 model: default_model(provider, env),
                 status,
+                active,
+                default,
             }
         })
         .collect()
@@ -162,12 +182,16 @@ impl ProviderConfig {
             providers()
                 .iter()
                 .find(|p| configured(p, env))
-                .ok_or_else(|| Error::Invalid("no AI provider configured".into()))?
+                .ok_or_else(|| {
+                    Error::Invalid(
+                        "no AI provider configured; set OLLAMA_HOST, LITELLM_BASE_URL, GEMINI_API_KEY or OPENAI_API_KEY, or run 'fetch-mix ai' for details".into(),
+                    )
+                })?
         } else {
             providers()
                 .iter()
                 .find(|p| p.id == requested)
-                .ok_or_else(|| Error::Invalid(format!("unknown AI provider: {requested}")))?
+                .ok_or_else(|| Error::Invalid(unknown_provider(&requested)))?
         };
         let first = |keys: &[&str]| {
             keys.iter()
@@ -199,15 +223,21 @@ impl ProviderConfig {
             _ => first(&[provider.environment[0]]),
         };
         if let Some(base) = endpoint.as_mut() {
+            *base = base.trim().to_owned();
+            // Ollama's own clients accept OLLAMA_HOST without a scheme.
+            if provider.id == "ollama" && !base.contains("://") {
+                base.insert_str(0, "http://");
+            }
             let url = reqwest::Url::parse(base)
                 .map_err(|e| Error::Invalid(format!("invalid AI endpoint: {e}")))?;
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err(Error::Invalid("AI endpoint must be an HTTP URL".into()));
             }
             *base = base.trim_end_matches('/').to_owned();
+            // Ollama is addressed through its native API, below the server root.
             if provider.id == "ollama" {
-                if !base.ends_with("/v1") {
-                    base.push_str("/v1")
+                if let Some(root) = base.strip_suffix("/v1") {
+                    *base = root.to_owned();
                 }
             } else if provider.id == "litellm" && !base.ends_with("/v1") {
                 base.push_str("/v1")
@@ -241,7 +271,7 @@ impl Llm {
                     .timeout(std::time::Duration::from_secs(120))
                     .build()?,
             )
-            .build();
+            .build()?;
         let mut target = client
             .resolve_service_target(ModelIden::new(config.provider.adapter, config.model))
             .await?;

@@ -6,11 +6,16 @@ use fetch_mix_cli::{
     youtube::{self, Comment},
 };
 use serde_json::json;
+fn no_llm() -> fetch_mix_cli::Result<&'static Llm> {
+    Err(fetch_mix_cli::Error::Invalid(
+        "no configured AI provider".into(),
+    ))
+}
 #[tokio::test]
 async fn comments_native_process_ai_and_cache() {
     let dir = common::scratch();
     let script = dir.path().join("yt-dlp");
-    let comments = json!({"title":"Live DJ Set","comments":[{"id":"c1","author":"Fan","text":"01. A - B\n02. C - D\n03. E - F","like_count":100}]});
+    let comments = json!({"title":"Live DJ Set","comments":[{"id":"c1","author":"Fan","text":"01. A - B\n02. C - D\n03. E - F","like_count":100},{"id":"c2","author":null,"text":null,"like_count":null}]});
     std::fs::write(
         &script,
         format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", comments),
@@ -24,7 +29,7 @@ async fn comments_native_process_ai_and_cache() {
     let server = common::Http::new(|request| {
         common::json(
             request,
-            json!({"choices":[{"index":0,"message":{"role":"assistant","content":"{\"found\":true,\"commentId\":\"c1\",\"tracks\":[{\"artist\":\"A\",\"title\":\"B\"}],\"skippedItems\":[]}"},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"message":{"role":"assistant","content":"{\"found\":true,\"commentId\":\"c1\",\"tracks\":[{\"artist\":\"A\",\"title\":\"B\",\"timestamp\":null}],\"skippedItems\":[{\"rawText\":\"Speech\"}]}"},"finish_reason":"stop"}]}),
         )
     });
     let env: Environment = [("OPENAI_BASE_URL".into(), format!("{}/v1", server.url))].into();
@@ -33,33 +38,26 @@ async fn comments_native_process_ai_and_cache() {
         .unwrap();
     let cache = Cache::new(dir.path().join("cache"));
     let token = CancellationToken::new();
-    let result = youtube::process(
-        "V19eCd8Odo8",
-        &script,
-        None,
-        Some(&cache),
-        Some(&llm),
-        &token,
-    )
-    .await
-    .unwrap();
+    let result = youtube::process("V19eCd8Odo8", &script, None, Some(&cache), Ok(&llm), &token)
+        .await
+        .unwrap();
     assert_eq!(result.video_title, "Live DJ Set");
     assert_eq!(result.tracks[0].raw_string, "A - B");
     std::fs::remove_file(script.clone()).unwrap();
     assert_eq!(
-        youtube::process("V19eCd8Odo8", &script, None, Some(&cache), None, &token)
+        youtube::process("V19eCd8Odo8", &script, None, Some(&cache), no_llm(), &token)
             .await
             .unwrap()
             .tracks,
         result.tracks
     );
     assert!(
-        youtube::process("invalid", &script, None, None, None, &token)
+        youtube::process("invalid", &script, None, None, no_llm(), &token)
             .await
             .is_err()
     );
     assert!(
-        youtube::process("11111111111", &script, None, None, None, &token)
+        youtube::process("11111111111", &script, None, None, no_llm(), &token)
             .await
             .is_err()
     );
@@ -67,6 +65,18 @@ async fn comments_native_process_ai_and_cache() {
         ("https://youtu.be/V19eCd8Odo8?t=2", "V19eCd8Odo8"),
         ("https://youtube.com/shorts/V19eCd8Odo8", "V19eCd8Odo8"),
         ("https://www.youtube.com/watch?v=V19eCd8Odo8", "V19eCd8Odo8"),
+        (
+            "https://music.youtube.com/watch?list=x&v=V19eCd8Odo8",
+            "V19eCd8Odo8",
+        ),
+        (
+            "https://www.youtube.com/live/V19eCd8Odo8?feature=share",
+            "V19eCd8Odo8",
+        ),
+        ("youtube.com/watch?v=V19eCd8Odo8", "V19eCd8Odo8"),
+        ("youtu.be/V19eCd8Odo8", "V19eCd8Odo8"),
+        ("https://www.youtube.com/@channel", ""),
+        ("https://example.org/V19eCd8Odo8", ""),
         ("https://youtube.com.evil.invalid/watch?v=V19eCd8Odo8", ""),
     ] {
         assert_eq!(youtube::video_id(input).unwrap_or_default(), id);
@@ -91,7 +101,7 @@ fn fake_yt_dlp(directory: &std::path::Path, body: &str) -> std::path::PathBuf {
 
 #[cfg(unix)]
 async fn failure(script: &std::path::Path, token: &CancellationToken) -> fetch_mix_cli::Error {
-    match youtube::process("V19eCd8Odo8", script, None, None, None, token).await {
+    match youtube::process("V19eCd8Odo8", script, None, None, no_llm(), token).await {
         Ok(_) => panic!("extraction succeeded"),
         Err(error) => error,
     }
@@ -142,7 +152,7 @@ async fn cancelled_extraction_terminates_yt_dlp_with_sigterm() {
         ),
     );
     let token = CancellationToken::new();
-    let operation = youtube::process("V19eCd8Odo8", &script, None, None, None, &token);
+    let operation = youtube::process("V19eCd8Odo8", &script, None, None, no_llm(), &token);
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => panic!("premature exit: {:?}", result.err()),

@@ -48,9 +48,22 @@ async fn a_satisfying_global_tool_wins_and_an_outdated_one_falls_back_to_the_man
         managed.join("yt-dlp")
     );
     let path = deps.child_path(&token).await.unwrap();
-    assert_eq!(std::env::split_paths(&path).next(), Some(managed));
+    assert_eq!(std::env::split_paths(&path).next(), Some(managed.clone()));
 
     assert!(deps.executable("ffmpeg", &token).await.is_err());
+    // A preview needs no satisfied tool, and prefers the copy a run would use.
+    let (executable, path) = deps.preview("yt-dlp", &token).await.unwrap();
+    assert_eq!(executable, managed.join("yt-dlp"));
+    assert_eq!(std::env::split_paths(&path).next(), Some(managed.clone()));
+    let (executable, _) = deps.preview("ffmpeg", &token).await.unwrap();
+    assert_eq!(executable, Path::new("ffmpeg"));
     token.cancel();
     assert!(deps.child_path(&token).await.is_err());
+    assert!(deps.preview("yt-dlp", &token).await.is_err());
+    assert!(deps.change(&[], false, &token).await.is_err());
+    assert!(
+        deps.change(&["yt-dlp".into()], false, &token)
+            .await
+            .is_err()
+    );
 }

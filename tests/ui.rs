@@ -38,7 +38,12 @@ fn line_streaming_home_folding_and_output_errors() {
         "[~/music]; '~'"
     );
     let bytes = Arc::new(Mutex::new(Vec::new()));
-    let ui = Ui::new(cli_command_kit::Mode::Agent, Buffer(bytes.clone()));
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let ui = Ui::with_diagnostics(
+        cli_command_kit::Mode::Agent,
+        Buffer(bytes.clone()),
+        Buffer(errors.clone()),
+    );
     let mut live = LiveOutput::new(&ui);
     live.feed(b"first", false).unwrap();
     assert!(bytes.lock().unwrap().is_empty());
@@ -46,7 +51,13 @@ fn line_streaming_home_folding_and_output_errors() {
     live.feed(b"error", true).unwrap();
     assert_eq!(&*bytes.lock().unwrap(), b"first line\n");
     live.finish().unwrap();
-    assert_eq!(&*bytes.lock().unwrap(), b"first line\nlasterror");
+    ui.diagnostic(" noted").unwrap();
+    ui.separator().unwrap();
+    assert_eq!(&*bytes.lock().unwrap(), b"first line\nlast");
+    assert_eq!(&*errors.lock().unwrap(), b"error noted\n");
+    let ui = Ui::new(cli_command_kit::Mode::Human, Buffer(errors.clone()));
+    ui.separator().unwrap();
+    assert!(errors.lock().unwrap().ends_with(b"==========\n"));
     let ui = Ui::new(cli_command_kit::Mode::Human, Broken);
     assert!(ui.line("broken").is_err());
     assert!(ui.write("broken").is_err());

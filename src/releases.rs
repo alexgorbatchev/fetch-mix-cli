@@ -1,9 +1,15 @@
 use crate::{Error, Result, llm::Environment};
 
+const GITHUB: &str = "https://github.com";
+const OWNER: &str = "alexgorbatchev";
+
+/// The release channel of `repository`: GitHub Releases, or the source that the
+/// `<prefix>_RUST_RELEASE_*` variables name together.
 pub fn from_environment(
     prefix: &str,
+    repository: &str,
     environment: &Environment,
-) -> Result<Option<cli_deps::ReleaseChannel>> {
+) -> Result<cli_deps::ReleaseChannel> {
     let values = ["BASE_URL", "OWNER", "REPO"].map(|suffix| {
         environment
             .get(&format!("{prefix}_RUST_RELEASE_{suffix}"))
@@ -12,7 +18,7 @@ pub fn from_environment(
             .trim()
     });
     if values.iter().all(|value| value.is_empty()) {
-        return Ok(None);
+        return Ok(cli_deps::ReleaseChannel::new(GITHUB, OWNER, repository)?);
     }
     if values.iter().any(|value| value.is_empty()) {
         return Err(Error::Invalid(format!(
@@ -20,7 +26,5 @@ pub fn from_environment(
         )));
     }
     let [base, owner, repository] = values;
-    Ok(Some(cli_deps::ReleaseChannel::new(
-        base, owner, repository,
-    )?))
+    Ok(cli_deps::ReleaseChannel::new(base, owner, repository)?)
 }
