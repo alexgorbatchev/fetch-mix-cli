@@ -1,33 +1,57 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  workflow_call:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: 'go.mod'
+          components: clippy, rustfmt, llvm-tools-preview
 
-      - name: Check module hygiene
-        run: go mod tidy -diff
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Build
-        run: go build ./...
+      - uses: extractions/setup-just@v4
 
-      - name: Vet
-        run: go vet ./...
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
 
-      - name: Test
-        run: go test -v ./...
+      - name: Check
+        run: just check
+
+  windows:
+    name: lint (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings

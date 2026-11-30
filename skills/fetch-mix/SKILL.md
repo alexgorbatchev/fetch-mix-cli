@@ -1,102 +1,109 @@
 ---
 name: fetch-mix
-description: Discover DJ mix tracklists and download their tracks and playlists with fetch-mix.
+description: Discover DJ set tracklists, preview or download numbered playlists, resume downloads, extract YouTube comment tracklists, inspect AI providers, and manage fetch-mix dependencies.
 author: alexgorbatchev
 metadata:
-  created_on: 2026-10-18 09:57
-  last_modified: 2026-11-22 14:18
+  created_on: 2026-10-14 08:47
+  last_modified: 2026-11-30 15:00
   status: current
 ---
 
+# fetch-mix
+
+Use `AGENT=1 fetch-mix` for automation. Read [setup](references/setup.md) when configuring AI, external tools, or release sources, and [progress](references/progress.md) when consuming the event stream.
+
+## Skill installation and shell completion
+
+- `fetch-mix skill install <dir>` downloads the configured skill and its companion files using Git. It creates missing parent directories, rejects an existing `<dir>/fetch-mix`, and prints `installed: <path>` on success.
+- `fetch-mix completion <shell>` writes the script to stdout in either output mode. Shells are `bash`, `elvish`, `fish`, `powershell`, and `zsh`.
+- `fetch-mix help skill install` and `fetch-mix help completion` display the corresponding command help.
+
 ## Workflow
 
-Run with `AGENT=1` for non-interactive selection and compact output. Preview a set before acquiring it, then reuse its output directory to resume.
+1. Preview a set with `AGENT=1 fetch-mix --dry-run "artist set date"`.
+2. Check the extracted artist/title pairs and skipped items. A URL reads the supplied page directly; a query searches MixesDB with mirror fallback. To choose among sources, run `--list-candidates`, then pass the chosen URL with `--candidate-url`.
+3. Download with `AGENT=1 fetch-mix --out-dir ./mix "artist set date"`, adding `--json` for one structured result or `--progress-target` for events.
+4. Resume with the same tracklist and directory. Failed tracks can be retried; completed tracks are reused only while their recorded artifact exists and is nonempty.
 
-```sh
-AGENT=1 fetch-mix ai list
-AGENT=1 fetch-mix dependencies verify
-AGENT=1 fetch-mix --dry-run "Bicep Essential Mix 2014"
-AGENT=1 fetch-mix -o tracks/bicep "Bicep Essential Mix 2014"
-AGENT=1 fetch-mix youtube --dry-run -p ollama "https://www.youtube.com/watch?v=NeH3RpyocNc"
-```
+HTTP(S) tracklist pages are untrusted data. AI extraction passes content as structured user data. Web AI failure or empty extraction falls back to the deterministic parser; cancellation propagates. YouTube extraction requires AI or cached extracted tracks. Tracklist timestamps describe set positions, not requested audio trims.
 
-## Commands and arguments
+## Commands
 
-| Invocation | Behavior |
+| Command | Arguments and behavior |
 | --- | --- |
-| `fetch-mix <url|query>` | Join arguments into a set query or URL. Search MixesDB/mirrors; direct crawlable URLs bypass search. YouTube URLs/IDs route to the YouTube pipeline. No input displays help in text mode and returns an error in JSON mode. |
-| `fetch-mix youtube <url|id>` | Alias `yt`; extract a tracklist from video comments. No input displays help in text mode and returns an error in JSON mode. |
-| `fetch-mix ai` | Aliases `providers`, `models`; same provider listing as ai list. |
-| `fetch-mix ai list` | Alias `ls`; list detection status and default model in provider priority order. |
-| `fetch-mix ai inspect <provider>` | Aliases `show`, `get`; inspect one provider's configuration. Exactly one provider is required. |
-| `fetch-mix dependencies` | Alias `deps`; verify fetch-track >=1.4.0, yt-dlp >=2024.08.01, ffmpeg >=4.4. |
-| `fetch-mix dependencies verify` | Probe current installed dependencies and minimum versions using the same managed execution PATH as downloads. Version checks do not reuse cached results. |
-| `fetch-mix dependencies install [dep...]` | Install missing named dependencies; omitted names select all. |
-| `fetch-mix dependencies update [dep...]` | Update named dependencies; omitted names select all. |
-| `fetch-mix self` | Display executable management help. |
-| `fetch-mix self upgrade` | Download a GitHub release and replace this executable. |
-| `fetch-mix skill` | Print the offline Skills CLI install command and repository URL, without arguments or command-specific flags. |
-| `fetch-mix help [command...]` | Display help for a command path. |
-| `fetch-mix completion` | Display shell completion help. |
-| `fetch-mix completion bash` | Write Bash completion script. |
-| `fetch-mix completion zsh` | Write Zsh completion script. |
-| `fetch-mix completion fish` | Write Fish completion script. |
-| `fetch-mix completion powershell` | Write PowerShell completion script. |
+| `fetch-mix [query-or-url]...` | Joins query-or-url tokens with spaces; no arguments displays help, or fails with `--json` or `--list-candidates`. Searches or scrapes a web tracklist; YouTube URLs and bare 11-character IDs use comment extraction. 1001tracklists URLs become search queries unless passed with `--candidate-url`. |
+| `fetch-mix youtube [url-or-id]...` | Alias `yt`; forces YouTube comment extraction. Accepts video URLs or IDs; no arguments displays its help, or fails in JSON mode. |
+| `fetch-mix ai` | Aliases `providers`, `models`; defaults to provider list. |
+| `fetch-mix ai list` | Alias `ls`; lists nine providers in auto-detection order. |
+| `fetch-mix ai inspect [provider]` | Aliases `show`, `get`; accepts provider ID or display name case-insensitively. Missing provider displays help, or fails in JSON mode. |
+| `fetch-mix dependencies` | Alias `deps`; defaults to verification. |
+| `fetch-mix dependencies verify` | Aliases `check`, `status`; verifies fetch-track >=1.4.0, yt-dlp >=2024.08.01, ffmpeg >=4.4 and fails on unsatisfied tools. |
+| `fetch-mix dependencies install [dependency]...` | Aliases `add`, `get`; dependency is fetch-track, yt-dlp, or ffmpeg. Omitted names install missing tools. A failure does not keep the other tools from installing. |
+| `fetch-mix dependencies update [dependency]...` | Alias `upgrade`; omitted names update all three tools. |
+| `fetch-mix self` | Displays executable management help. |
+| `fetch-mix self upgrade` | Atomically replaces the running executable with the latest GitHub release or configured release source, or reports current. |
+| `fetch-mix skill` | Prints the canonical Skills CLI installation pointer verbatim. It does not read local guide files at runtime. |
+| `fetch-mix help [COMMAND...]` | Displays root or nested command help; `fetch-mix help youtube`, `fetch-mix help ai`, `fetch-mix help ai list`, `fetch-mix help ai inspect`, `fetch-mix help dependencies`, `fetch-mix help dependencies verify`, `fetch-mix help dependencies install`, `fetch-mix help dependencies update`, `fetch-mix help self`, `fetch-mix help self upgrade`, `fetch-mix help skill`, and `fetch-mix help help` address the generated help tree. |
+| `fetch-mix ai help [COMMAND]` | Group help; `fetch-mix ai help list`, `fetch-mix ai help inspect`, and `fetch-mix ai help help` display nested command help. |
+| `fetch-mix dependencies help [COMMAND]` | Group help; `fetch-mix dependencies help verify`, `fetch-mix dependencies help install`, `fetch-mix dependencies help update`, and `fetch-mix dependencies help help` display nested command help. |
+| `fetch-mix self help [COMMAND]` | Group help; `fetch-mix self help upgrade` and `fetch-mix self help help` display nested command help. |
 
 ## Flags
 
-Dependency verify aliases are `check` and `status`; install aliases are `add` and `get`; update also accepts `upgrade`.
+Pipeline flags apply to root and youtube unless marked otherwise and follow the subcommand they apply to. Defaults below are runtime defaults when a flag is absent.
 
-Root and youtube accept these local flags.
-
-| Flag | Type | Default | Effect |
-| --- | --- | --- | --- |
-| `--json` | bool | false | Return one structured JSON result on stdout; diagnostics go to stderr. Available globally. |
-| `--list-candidates` | bool | false | List source candidates without extraction or downloading. |
-| `--candidate-url` | string | "" | Extract the exact selected HTTP(S) source URL without searching again. |
-| `--out-dir`, `-o` | string | "" | Empty selects cwd/{sanitized mix title}; explicit path selects destination. |
-| `--dry-run` | bool | false | Preview tracks, output paths, and playlist; still fetches tracklist sources, calls AI, and can populate caches. |
-| `--no-cache` | bool | false | Bypass cached searches, tracklists, and comments. |
-| `--sources`, `-s` | string | youtube,soundcloud | Comma-separated sources forwarded to fetch-track. |
-| `--skip-verify` | bool | false | Skip delegated audio quality verification. |
-| `--skip-metadata` | bool | false | Skip delegated tags/artwork. |
-| `--llm-provider`, `-p` | string | auto | auto, ollama, litellm, gemini, openai, anthropic, openrouter, deepseek, groq, custom. |
-| `--llm-model`, `-m` | string | "" | Empty selects provider default below. |
-| `--progress-target` | string | "" | unix:///path.sock, tcp://host:port, fd://3, stdout, stderr. |
-| `--progress-socket` | string | "" | Socket shorthand, lower precedence than explicit target. |
-| `--auto-install` | bool | false | Install missing dependencies without prompting. |
-
-Root-only `--interactive` / `-i` (bool, default false) prompts to select a search result in human mode; agent mode always selects the first. Global `--verbose` / `-v` (bool, default false) enables diagnostic logs. All commands accept `--help` / `-h` (bool, default false). Root `--version` (bool, default false) prints raw version plus newline. Shell completion offers `--no-descriptions` (bool, default false) where supported.
-
-## Providers and environment
-
-Auto-selection uses the first detected provider in this order:
-
-| Provider | Default model | Detection variable |
+| Flag | Type and default | Contract |
 | --- | --- | --- |
-| ollama | llama3.2 | OLLAMA_HOST or OLLAMA_URL |
-| litellm | gemini-2.5-flash | LITELLM_BASE_URL, LITELLM_URL, or LITELLM_API_KEY |
-| gemini | gemini-2.5-flash | GEMINI_API_KEY |
-| openai | gpt-4o-mini | OPENAI_API_KEY |
-| anthropic | claude-3-5-haiku-latest | ANTHROPIC_API_KEY |
-| openrouter | google/gemini-2.5-flash | OPENROUTER_API_KEY |
-| deepseek | deepseek-chat | DEEPSEEK_API_KEY |
-| groq | llama-3.3-70b-versatile | GROQ_API_KEY |
-| custom | gpt-4o-mini | OPENAI_BASE_URL |
+| `--json` | bool; false | Global; prints one JSON result on stdout and diagnostics on stderr, and never prompts. |
+| `--list-candidates` | bool; false | Prints `{status,candidates:[{title,url}]}` without dependencies, extraction or downloads. A YouTube URL or ID gives one canonical video. |
+| `--candidate-url` | string; empty | Uses this exact HTTP(S) source without searching again. The query is still required. Credentials in the URL are rejected. |
+| `--out-dir`, `-o` | string path; unset | Default (also for `.`) current directory plus sanitized mix title. |
+| `--dry-run` | bool; false | Prints tracks and target paths, creates no audio/playlist/manifest; network access and cache writes may occur. Uses managed tools without installing. |
+| `--interactive`, `-i` | bool; false | Root only; human prompt selects 1..N, invalid/empty/EOF selects first. Agent mode selects first. |
+| `--auto-install` | bool; false | Automatically installs missing dependencies before a real download. Otherwise human mode prompts; agent and JSON modes fail without prompting. |
+| `--no-cache` | bool; false | Disables Mix page/comment/extraction caches. Does not change fetch-track's cache. |
+| `--sources`, `-s` | string; youtube,soundcloud | Comma-separated youtube/soundcloud/bandcamp; passes through to fetch-track. Empty leaves fetch-track's default. |
+| `--skip-verify` | bool; false | Passes through to skip audio-quality checks. |
+| `--skip-metadata` | bool; false | Passes through to skip cover art/metadata. |
+| `--llm-provider`, `-p` | string; auto | auto, ollama, litellm, gemini, openai, anthropic, openrouter, deepseek, groq, custom. |
+| `--llm-model`, `-m` | string; empty | Overrides the selected provider's default model. |
+| `--progress-target` | string; empty | stdout, stdout://, stderr, stderr://, unix://PATH, tcp://HOST:PORT, fd://N; Unix paths or host:port shorthand also accepted. |
+| `--progress-socket` | string; empty | Fallback target when --progress-target is absent. |
+| `--verbose`, `-v` | bool; false | Global; streams child downloader diagnostics. |
+| `--version` | bool; false | Root only; raw version and newline. |
+| `--help`, `-h` | bool; false | Displays aligned help. Agent help begins with a usage-skill alert. |
 
-OLLAMA_MODEL and LITELLM_MODEL override their default models. Explicit Ollama defaults to http://localhost:11434. LiteLLM resolves endpoint from LITELLM_BASE_URL, LITELLM_URL, LITELLM_API_BASE, then http://localhost:4000; credentials from LITELLM_API_KEY or LITELLM_KEY. Custom uses OPENAI_BASE_URL and OPENAI_API_KEY. Detection is based on configured variables, not a connectivity probe.
+Progress target precedence: --progress-target, then --progress-socket, then FETCH_MIX_PROGRESS_TARGET. AGENT=1, true or yes enables machine formatting. Text output and child diagnostics fold the home directory to `~`; JSON results and progress events do not.
 
-AGENT values 1, true, yes enable agent mode. FETCH_MIX_PROGRESS_TARGET supplies progress destination after explicit flags. FETCH_MIX_DEV=1 or true, or an existing local .tmp directory, selects .tmp caching; otherwise caching uses the platform user cache directory under fetch-mix (XDG_CACHE_HOME on platforms honoring it). PATH locates external tools. Managed dependencies use XDG_DATA_HOME/fetch-mix/bin or ~/.local/share/fetch-mix/bin; yt-dlp installs there as its unpacked build in bin/yt-dlp/. A PATH copy meeting the minimum version wins; a managed copy is used only when that copy is missing or outdated.
+## JSON results
 
-## Output, errors, and side effects
+- Mix: `{status,title,source_url,tracks,skipped}`. `status` is success, preview (`--dry-run`), partial (at least one failed track, exit 1), or error (with `error`). Each track has `index`, `artist`, `title`, `status` (planned, pending, completed, failed), and available `timestamp`, `output_file`, `error`. Skipped items have `rawText` and available `timestamp`, `reason`.
+- Failures before a mix result: `{status:"error",error}`.
+- `ai list`: `{providers:[...]}`; `ai inspect`: one provider with `ID`, `Name`, `DefaultModel`, `EnvVar`, `Status`, `Active`, `IsDefault`.
+- `dependencies` commands: `{status,dependencies,changed}` and `error` on failure. Status is ok or error. Each dependency has `name`, `minVersion`, `detectedVersion`, `installed`, `satisfied`, and available `error`; `changed` names the installed or updated tools.
+- `self upgrade`: `{status,version}` with status ok, current, or error (with `error`).
 
-- Human output uses labeled provider entries and full-width terminal separators. Agent provider lists are TSV; pipeline results and status are compact lines. Help writes stdout; errors write stderr. Every agent help screen starts with a skill-reading alert. Displayed home paths use ~.
-- Search selects the first result unless human interactive selection is requested. Downloads run sequentially through fetch-track. Tracklist pages/comments may be sent to the selected AI provider; provider charges depend on that account.
-- Output contains numbered audio filenames, mix_manifest.json, and playlist.m3u. Resume requires the same mix name and ordered artist, title, search query, and timestamp values; completed nonempty files are skipped. A mismatch stops acquisition without replacing the manifest; select another --out-dir. Files and progress payloads contain actual paths; display folding changes presentation only.
-- Dry-run previews do not acquire audio or write the output manifest/playlist, but network and cache activity still occur. Dependency installation and self upgrade change installed executables; updating yt-dlp downloads its latest unpacked build again.
-- Interrupting a run sends SIGTERM to the yt-dlp or fetch-track process group and SIGKILL to members still running 5 seconds later. A second interrupt kills those process groups immediately and exits. Send SIGINT or SIGTERM to fetch-mix itself, not to its children.
-- Progress streams NDJSON events over the requested transport. A progress setup error stops acquisition. The fetch-mix event protocol is independent of tag-track's job envelope.
-- Missing dependencies, invalid providers, empty search results, extraction failures, download failures, and playlist-write failures return errors. Failed downloads do not stop attempts for the remaining tracks; the command exits 1 after saving results. Agent output reports status: error, and the final complete progress event includes error text and downloaded/failed counts. Retry the same set and destination after resolving the cause. Unreadable or malformed existing manifests are rejected without overwriting them; repair the manifest or choose a new output directory.
+## Output and side effects
+
+- Agent dry runs print status, target_dir, playlist, total_tracks, ordered `index:` rows, and `skipped:` rows. Search results are `result: N<TAB>title` lines. Output order follows extracted track order.
+- Agent downloads print one `[NN/NN]` line per track, child output, and `status: complete` or `status: error` with downloaded and failed counts. Failed tracks are `ERR:` lines on stderr.
+- Agent `ai list` emits four TSV fields: provider ID, default model, primary environment variable, status. `ai inspect` emits provider, name, default_model, env_var, status as key/value lines. First configured provider is WILL BE USED, other configured providers Detected, missing providers Not Detected (local defaults included).
+- Agent `dependencies verify` emits `name: ok (version V, min M)`, `name: fail (...)` or `name: missing` lines and a status line. Installation/update emits `OK: installed NAME` or `OK: updated NAME`, or `status: satisfied`. Upgrade emits `OK: upgraded fetch-mix to V`, or status current and version. Installation during a run reports on stderr.
+- Real downloads create target directory, numbered files (`01 - original.ext`), playlist.m3u, and mix_manifest.json. Playlist contains every planned track: completed files use their recorded name; incomplete tracks use an existing matching numbered file or a placeholder path. A playlist entry alone does not prove download success. Failed downloads remain recorded; a later run retries them. Existing unrelated numbered files are protected from overwrite.
+- Manifest keys: mixTitle, targetDir, createdAt, updatedAt, tracks, skipped. Each track has index, artist, title, rawString, status, and available timestamp, actualFile, duration, bandwidthHz, qualityRating, gainOffsetDb, sourceUrl, error. Title and track identity/order must match; corrupt/mismatched manifests fail and are kept.
+- Files are accepted from the child completion event path or exactly one new regular file. Files must be nonempty and resolve within the target directory. Resume checks recorded file names and artifacts again.
+- Mix caches use `.tmp/` when it exists or FETCH_MIX_DEV=1/true, otherwise platform cache directory/fetch-mix. Caches are lazy atomic JSON files; corrupted entries are misses and unwritable caches are ignored. A tool on PATH that meets the minimum version takes precedence; otherwise the managed copy in the data directory runs. Child processes receive a PATH that resolves tools the same way.
+- Downloads run sequentially with a short randomized delay. Each child runs in its own Unix process group, so a terminal Ctrl-C reaches only fetch-mix. The first SIGINT/SIGTERM cancels: the child group receives SIGTERM, its output pipes keep draining, and members still running after the grace period (10 seconds for fetch-track, 5 seconds for yt-dlp comment extraction) receive SIGKILL before the leader is reaped. A failed progress event stops the downloader the same way. A second signal kills the running groups and exits at once. On Windows, children belong to a job that ends with fetch-mix, and their diagnostics print when they finish.
+
+## Exit statuses
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Success, help, version, or all requested downloads completed/resumed |
+| 1 | Validation, I/O, network, provider, dependency, or partial download failure |
+| 130 | Cancellation |
+
+Errors are printed once to stderr. A command that downloaded some tracks can still fail; inspect the manifest before retrying. Output success does not prove the quality of a skipped verification step.
 
 ## Contributing fixes
 

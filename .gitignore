@@ -1,31 +1,7 @@
-# Binaries and build outputs
-bin/
-/fetch-mix
-fetch-mix-cli
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-*.test
-*.out
-
-# Directories and symlinks
-.tmp/
-downloads/
-.codegraph
-.codegraph/
-.cache/
-.pi-subagents/
-dist/
-build/
-
-# IDE & OS files
-.DS_Store
-.idea/
-.vscode/
-*.swp
-*.swo
-
-# Worktrees
-.workspaces/
+/target/
+/bin/
+/.tmp/
+/.workspaces/
+.env
+.env.*
+!.env.example
