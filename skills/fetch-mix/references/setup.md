@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-14 08:47
-last_modified: 2026-11-30 15:00
+last_modified: 2026-12-16 05:38
 status: current
 ---
 
@@ -43,9 +43,6 @@ BASE_URL requires HTTPS; loopback HTTP is accepted for local testing. URL creden
 
 Release discovery uses `/OWNER/REPO/releases/latest` redirect tags. Downloads use `/OWNER/REPO/releases/download/TAG/PREFIX_VERSION_OS_ARCH.tar.gz` (zip on Windows), trying repository prefix then binary prefix. OS is linux, darwin or windows; ARCH is amd64 or arm64. The archive must contain the matching regular executable. Installation stages and replaces the executable atomically. Self-update skips current or older versions.
 
-## Environment and files
+## Environment
 
-- AGENT=1 enables machine output; FETCH_MIX_PROGRESS_TARGET supplies the fallback NDJSON target.
-- FETCH_MIX_DEV=1 or true selects the current `.tmp/` cache directory; an existing `.tmp/` also selects it.
-- HOME and platform directory settings determine home-folded display paths; XDG_CACHE_HOME/platform cache determines the cache fallback. XDG_DATA_HOME determines the managed tools directory.
-- PATH supplies external tools; a satisfying tool on PATH takes precedence over the managed copy. AI API keys are inherited by native provider clients and remain absent from metadata output.
+XDG_CACHE_HOME (or the platform cache directory) holds caches unless FETCH_MIX_DEV selects `.tmp/`; XDG_DATA_HOME holds managed tools. AI API keys are passed to the provider clients and never appear in metadata output.
