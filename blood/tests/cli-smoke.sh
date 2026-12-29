@@ -20,13 +20,15 @@ python3 - "$tmp" <<'PY' &
 import functools
 import http.server
 from pathlib import Path
+from socketserver import ThreadingTCPServer
 import sys
 
 root = Path(sys.argv[1])
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-(root / "port").write_text(str(server.server_port))
-server.serve_forever()
+with ThreadingTCPServer(("127.0.0.1", 0), handler) as server:
+    server.daemon_threads = True
+    (root / "port").write_text(str(server.server_address[1]))
+    server.serve_forever()
 PY
 server=$!
 attempts=0

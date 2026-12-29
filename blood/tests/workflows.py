@@ -1,12 +1,13 @@
 """Exercise the Blood CLI with synthetic search, web, model and comment fixtures."""
 
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+from socketserver import ThreadingTCPServer
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -83,14 +84,15 @@ def fixture_environment():
     curl = shutil.which("curl")
     assert curl
     with TemporaryDirectory(prefix="fetch-mix-blood-workflows.") as root:
-        with ThreadingHTTPServer(("127.0.0.1", 0), Fixtures) as server:
+        with ThreadingTCPServer(("127.0.0.1", 0), Fixtures) as server:
+            server.daemon_threads = True
             server.calls = []
             server.stalled = Event()
             server.release = Event()
             worker = Thread(target=server.serve_forever)
             worker.start()
             try:
-                base = f"http://127.0.0.1:{server.server_port}"
+                base = f"http://127.0.0.1:{server.server_address[1]}"
                 wrapper = Path(root, "curl")
                 wrapper.write_text("""#!/bin/sh
 for arg do
