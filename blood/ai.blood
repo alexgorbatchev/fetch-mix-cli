@@ -92,7 +92,7 @@ priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mo
         }
         return move text
     }
-    let cells: Vec<Vec<str>> = [["Provider", "Default model", "Environment", "Status"]]
+    let cells: Vec<Vec<str>> = [["Provider", "Default model", "Environment", "Configuration"]]
     for row in rows {
         cells.push([row.ID.clone(), row.DefaultModel.clone(), row.EnvVar.clone(), row.Status.clone()])
     }
