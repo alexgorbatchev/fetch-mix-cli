@@ -37,6 +37,7 @@ class Fixtures(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        self.server.gets.append(self.path)
         split = urlsplit(self.path)
         if split.path == "/w/api.php":
             assert parse_qs(split.query) == {
@@ -87,6 +88,7 @@ def fixture_environment():
         with ThreadingTCPServer(("127.0.0.1", 0), Fixtures) as server:
             server.daemon_threads = True
             server.calls = []
+            server.gets = []
             server.stalled = Event()
             server.release = Event()
             worker = Thread(target=server.serve_forever)
@@ -110,6 +112,7 @@ exec "$FIXTURE_CURL" "$@"
                 video = Path(root, "yt-dlp")
                 info = json.dumps({
                     "title": "Video Fixture",
+                    "formats": [{"url": "https://example.invalid/private-media"}],
                     "comments": [
                         {"text": "Track order:\nAda / First\nLin / Second\nJo / Third", "like_count": 2},
                         {"text": "Ada - One\nLin - Two\nJo - Three"},
@@ -143,7 +146,7 @@ def verify(cli):
         calls = server.calls
         def run(*args, env=None, selection="", status=0):
             result = subprocess.run([cli, *args], input=selection, text=True,
-                                    capture_output=True, env=clean_env | (env or {}), timeout=10)
+                                    capture_output=True, env=clean_env | (env or {}), cwd=clean_env["HOME"], timeout=10)
             assert result.returncode == status, (result.returncode, result.stdout, result.stderr)
             assert FIXTURE_KEY not in result.stdout + result.stderr
             return result
@@ -223,6 +226,71 @@ def verify(cli):
         assert json.loads(calls[-1][2]["messages"][1]["content"])[0]["id"] == "1"
         local_video = json.loads(run(*youtube, "-m", "unknown-comment", env=configured).stdout)
         assert [track["title"] for track in local_video["tracks"]] == ["One", "Two", "Three"]
+
+        cached_video = ["youtube", "abc123-De_f", "--dry-run", "--json"]
+        cli_cache = {"FETCH_MIX_DEV": "1"}
+        home = Path(clean_env["HOME"])
+        cache = home / ".tmp" / "fetch-mix-blood"
+        extractor = home / "yt-dlp"
+        disabled = extractor.with_suffix(".disabled")
+        assert json.loads(run(*cached_video, "--no-cache", "-m", "comments",
+                              env=cli_cache | configured).stdout) == ai_video
+        assert not cache.exists(), "bypass wrote a cache for a successful extraction"
+        cold = run(*cached_video, "-m", "comments", env=cli_cache | configured)
+        assert json.loads(cold.stdout) == ai_video
+        extractor.rename(disabled)
+        attempted = len(calls)
+        warm = run(*cached_video, env=cli_cache)
+        assert warm.stdout == cold.stdout, "warm YouTube cache lost the extracted tracklist"
+        assert run(*cached_video, "-m", "comments", env=cli_cache | configured).stdout == cold.stdout
+        assert len(calls) == attempted
+        assert json.loads(run(*cached_video, "-p", "custom", env=cli_cache | bad_endpoint,
+                              status=1).stdout)["status"] == "error"
+        alias = json.loads(run("yt", "https://youtu.be/abc123-De_f?t=10",
+                               "--dry-run", "--json", env=cli_cache).stdout)
+        assert alias["tracks"] == ai_video["tracks"] and alias["skipped"] == ai_video["skipped"]
+        assert alias["source_url"] == "https://youtu.be/abc123-De_f?t=10"
+
+        resolved = cache / "yt_tracks_abc123-De_f.json"
+        raw, = cache.glob("*.txt")
+        assert "formats" not in raw.read_text()
+        assert FIXTURE_KEY not in resolved.read_text() and base not in resolved.read_text()
+        original = resolved.read_bytes()
+        entry = json.loads(original)
+        assert entry["videoId"] == "abc123-De_f" and entry["videoTitle"] == "Video Fixture"
+        for invalid in (b"{", json.dumps(entry | {"videoId": "xyz123-De_f"}).encode(),
+                        json.dumps(entry | {"tracks": []}).encode()):
+            resolved.write_bytes(invalid)
+            attempted = len(calls)
+            repaired = run(*cached_video, "-m", "comments", env=cli_cache | configured)
+            assert repaired.stdout == cold.stdout and len(calls) == attempted + 1
+            assert resolved.read_bytes() == original
+
+        bypass = run(*cached_video, "--no-cache", env=cli_cache, status=1)
+        assert json.loads(bypass.stdout)["status"] == "error"
+        disabled.rename(extractor)
+        assert json.loads(run(*cached_video, "--no-cache", "-m", "unknown-comment",
+                              env=cli_cache | configured).stdout) == local_video
+        assert resolved.read_bytes() == original
+
+        resolved.unlink()
+        raw.write_text("{")
+        assert run(*cached_video, env=cli_cache).stdout == run(*cached_video, "--no-cache").stdout
+        assert not resolved.exists(), "local fallback must leave configured AI eligible to extract"
+        assert run(*cached_video, "-m", "comments", env=cli_cache | configured).stdout == cold.stdout
+
+        cached_page = ["--json", "--dry-run", "--candidate-url", base + "/page"]
+        extracted = json.loads(run(*cached_page, env=cli_cache | configured).stdout)
+        gets, posts = len(server.gets), len(calls)
+        selected_page = run("abc123-De_f", *cached_page, "--sources", "youtube", env=cli_cache)
+        assert json.loads(selected_page.stdout)["tracks"][0]["artist"] == "Ada"
+        reparsed = json.loads(run(*cached_page, env=cli_cache).stdout)
+        assert extracted["tracks"][0]["artist"] == "AI Fixture" and reparsed["tracks"][0]["artist"] == "Ada"
+        assert len(server.gets) == gets and len(calls) == posts
+        refreshed = json.loads(run(*cached_page, env=cli_cache | configured).stdout)
+        assert refreshed == extracted and len(server.gets) == gets and len(calls) == posts + 1
+        run(*cached_page, "--no-cache", env=cli_cache)
+        assert len(server.gets) == gets + 1
 
         with subprocess.Popen([cli, *page, "-m", "stall"], env=clean_env | configured,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

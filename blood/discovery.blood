@@ -181,7 +181,7 @@ priv fn page_tracks(candidate: Candidate, content: str, config: Option<AiConfig>
 priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig>) -> Tracklist
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
-    let key = "page:${candidate.url}"
+    let key = raw_cache_name("page:${candidate.url}")
     let content = cached_text(cache, key)
     if !content.is_empty() {
         let list = page_tracks(candidate, content, config)?
