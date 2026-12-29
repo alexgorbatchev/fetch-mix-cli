@@ -37,13 +37,7 @@ priv fn video_id(input: str) -> str {
     if valid_video_id(id) { move id } else { "" }
 }
 
-priv fn fetch_comments(id: str, policy: Provisioning) -> str
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
-    fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
-    with_cancellation() { cancel => fetch_comments_cancellable(id, policy, cancel)? }?
-}
-
-priv fn fetch_comments_cancellable(id: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> str
+priv fn fetch_comments(id: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> str
     needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     let tools = preflight([required_tools()[1].clone()], policy, cancel)?
@@ -87,9 +81,9 @@ priv fn best_comment(info: VideoInfo) -> Tracklist fails { regex.Refused } {
 @derive(std.Json)
 priv struct AiComment { id: str, text: str, like_count: i64 }
 
-priv fn extract_comment_tracks(info: VideoInfo, config: Option<AiConfig>) -> Tracklist
-    needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
-    fails { Cancelled, std.sys.IoError } {
+priv fn extract_comment_tracks(info: VideoInfo, config: Option<AiConfig>, cancel: std.tasks.CancelSource) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Cancelled } {
     if config.is_some() {
         let candidates: Vec<AiComment> = []
         let ids: Vec<str> = []
@@ -101,7 +95,7 @@ priv fn extract_comment_tracks(info: VideoInfo, config: Option<AiConfig>) -> Tra
             candidates.push(AiComment { id: move id, text: comment.text.clone(), like_count: comment.like_count ?? 0 })
         }
         if !ids.is_empty() {
-            let list = ai_extract(config, std.json.encode(candidates), ids)?
+            let list = ai_extract(config, std.json.encode(candidates), ids, cancel)?
             if !list.tracks.is_empty() { return move list }
         }
     }
@@ -128,33 +122,36 @@ priv fn cached_video_tracks(cache: str, name: str, id: str) -> Option<CachedVide
     .Some(move value)
 }
 
-priv fn read_video_info(id: str, cache: str, policy: Provisioning) -> VideoInfo
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+priv fn read_video_info(id: str, cache: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> VideoInfo
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     let name = raw_cache_name("youtube:$id")
     let cached: Option<VideoInfo> = try std.json.decode(cached_text(cache, name))
     if cached is .Some(info) && !info.comments.is_empty() { return move info }
 
-    let raw = fetch_comments(id, policy)?
+    let raw = fetch_comments(id, policy, cancel)?
     let info: VideoInfo = try { std.json.decode(raw)? } catch {
         std.json.Bad { .. } => fail RunError { message: "yt-dlp returned invalid YouTube comment data" },
     }
     // Keep comment data for another extraction attempt. Drop unrelated yt-dlp metadata.
+    check_cancel(cancel)?
     let _ = store_text(cache, name, std.json.encode(info))
     move info
 }
 
-priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provisioning) -> (str, Tracklist)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provisioning, cancel: std.tasks.CancelSource) -> (str, Tracklist)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    check_cancel(cancel)?
     let name = "yt_tracks_$id.json"
     if cached_video_tracks(cache, name, id) is .Some(cached) {
         return (move cached.videoTitle, Tracklist { tracks: move cached.tracks, skipped: move cached.skippedItems })
     }
 
-    let info = read_video_info(id, cache, policy)?
+    let info = read_video_info(id, cache, policy, cancel)?
     let title = if info.title.is_empty() { "YouTube $id" } else { info.title.clone() }
-    let extracted = extract_comment_tracks(info, config)?
+    let extracted = extract_comment_tracks(info, config, cancel)?
+    check_cancel(cancel)?
     if !extracted.tracks.is_empty() {
         let resolved = CachedVideoTracks {
             videoId: id.clone(), videoTitle: title.clone(), tracks: move extracted.tracks, skippedItems: move extracted.skipped,
@@ -163,6 +160,7 @@ priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provis
         return (move title, Tracklist { tracks: move resolved.tracks, skipped: move resolved.skippedItems })
     }
     let tracks = best_comment(info)?
+    check_cancel(cancel)?
     if tracks.tracks.is_empty() { fail RunError { message: "No comments contained a recognizable tracklist" } }
     (move title, move tracks)
 }

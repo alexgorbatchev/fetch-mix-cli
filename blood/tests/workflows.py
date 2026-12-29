@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -36,10 +37,27 @@ class Fixtures(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def stall(self):
+        # Deliver a partial body so cancellation must interrupt response reads.
+        self.send_response(200)
+        self.send_header("Content-Length", "100")
+        self.end_headers()
+        self.wfile.write(b"{")
+        self.wfile.flush()
+        self.server.stalled.set()
+        self.server.release.wait(timeout=15)
+
     def do_GET(self):
         self.server.gets.append(self.path)
         split = urlsplit(self.path)
         if split.path == "/w/api.php":
+            query = parse_qs(split.query)["srsearch"]
+            if query == ["stalled fixture"]:
+                self.stall()
+                return
+            if query in (["mirror fixture"], ["fallback fixture"]):
+                self.send({}, 503)
+                return
             assert parse_qs(split.query) == {
                 "action": ["query"], "list": ["search"], "srsearch": ["synthetic fixture"], "format": ["json"]
             }
@@ -48,11 +66,35 @@ class Fixtures(BaseHTTPRequestHandler):
             params = parse_qs(split.query)
             assert params["action"] == ["raw"]
             title = params["title"][0].replace("_", " ")
+            if title == "Stalled Fixture":
+                self.stall()
+                return
+            if title == "Raw Fallback":
+                self.send({}, 502)
+                return
             assert title in SET_NAMES
             self.send(f"Tracklist\nAda - {title}\nLin - Closer")
-        elif self.path in ("/w/First_Fixture", "/w/Second_Fixture", "/page"):
+        elif self.path in ("/w/First_Fixture", "/w/Second_Fixture", "/w/Raw_Fallback", "/page"):
             title = self.path.rsplit("/", 1)[1].replace("_", " ")
             self.send(f'<h1>Tracklist</h1><p>Ada - {title} “quoted” \\ path</p><p>Lin - Closer</p>')
+        elif self.path == "/stall":
+            self.stall()
+        elif self.path == "/large-page":
+            self.send("<h1>Tracklist</h1><p>Ada - First</p><p>" + "x" * (512 * 1024) + "</p>")
+        elif split.path == "/mirror/stalled":
+            self.stall()
+        elif split.path == "/mirror/working":
+            self.send([{"title": {"rendered": "Mirror Fixture"}, "link": self.server.base + "/page"}])
+        elif self.path.startswith("/redirect/"):
+            remaining = int(self.path.rsplit("/", 1)[1])
+            self.send_response(302)
+            self.send_header("Location", f"/redirect/{remaining - 1}" if remaining else "/page")
+            self.end_headers()
+        elif self.path == "/oversized":
+            try:
+                self.send("<h1>Tracklist</h1><p>Ada - First</p>" + " " * (8 * 1024 * 1024))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         else:
             self.send({}, 404)
 
@@ -61,8 +103,7 @@ class Fixtures(BaseHTTPRequestHandler):
         self.server.calls.append((self.path, self.headers.get("Authorization"), request))
         model = request["model"]
         if model == "stall":
-            self.server.stalled.set()
-            self.server.release.wait(timeout=10)
+            self.stall()
             return
         if model == "failure":
             self.send({"error": FIXTURE_KEY}, 502)
@@ -95,14 +136,27 @@ def fixture_environment():
             worker.start()
             try:
                 base = f"http://127.0.0.1:{server.server_address[1]}"
+                server.base = base
                 wrapper = Path(root, "curl")
                 wrapper.write_text("""#!/bin/sh
+printf '%s\\n' "$$" >> "$HOME/curl-pids"
 for arg do
     case "$arg" in
+        --config)
+            if [ -n "$FIXTURE_STALL_CONFIG" ]; then
+                exec "$FIXTURE_CURL" --disable --silent -- "$FIXTURE_BASE/stall"
+            fi
+            ;;
         https://www.mixesdb.com/w/*)
             exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/w/${arg#*/w/}"
             ;;
         "$FIXTURE_BASE"/*) ;;
+        https://www.openingtrack.com/*mirror*fixture*)
+            exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/mirror/stalled"
+            ;;
+        https://tracklist.club/*mirror*fixture*|https://www.openingtrack.com/*fallback*fixture*)
+            exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/mirror/working"
+            ;;
         http://*|https://*) exit 77 ;;
     esac
 done
@@ -139,6 +193,90 @@ fi
                 server.release.set()
                 server.shutdown()
                 worker.join()
+
+
+def assert_cancelled(cli, args, env, server, signum):
+    home = Path(env["HOME"])
+    log = home / "curl-pids"
+    previous = len(log.read_text().splitlines()) if log.exists() else 0
+    server.stalled.clear()
+    with subprocess.Popen([cli, *args], env=env, cwd=home, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            assert server.stalled.wait(timeout=5), "request did not reach the fixture"
+            process.send_signal(signum)
+            started = time.monotonic()
+            stdout, stderr = process.communicate(timeout=2)
+            assert process.returncode == 130, (process.returncode, stdout, stderr)
+            assert json.loads(stdout) == {"status": "error", "error": "Cancelled"}, stdout
+            pids = log.read_text().splitlines()[previous:]
+            assert pids, "the fixture curl never started"
+            for pid in pids:
+                assert process_status(pid) == "", f"curl {pid} was not reaped"
+            print(f"{signum.name}: {args[-1]} cancelled in {time.monotonic() - started:.3f}s")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            if log.exists():
+                for pid in log.read_text().splitlines()[previous:]:
+                    if process_status(pid).split("/")[-1] == "curl":
+                        try:
+                            os.kill(int(pid), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+
+def process_status(pid):
+    return subprocess.run(["ps", "-o", "comm=", "-p", pid], capture_output=True,
+                          text=True, timeout=2).stdout.strip()
+
+
+def verify_cancellation(cli):
+    with fixture_environment() as (base, clean_env, server):
+        home = Path(clean_env["HOME"])
+        output = home / "planned"
+        cache = home / ".tmp" / "fetch-mix-blood"
+        env = clean_env | {"FETCH_MIX_DEV": "1"}
+        hosted = env | {"LITELLM_BASE_URL": base, "LITELLM_KEY": FIXTURE_KEY}
+        args = ["--json", "--dry-run", "--out-dir", str(output)]
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            for target, expected in [
+                (base + "/stall", ["/stall"]),
+                ("stalled fixture", ["/w/api.php"]),
+                ("mirror fixture", ["/w/api.php", "/mirror/stalled"]),
+                ("https://www.mixesdb.com/w/Stalled_Fixture", ["/w/index.php"]),
+            ]:
+                requests, calls = len(server.gets), len(server.calls)
+                log = home / "curl-pids"
+                attempts = len(log.read_text().splitlines()) if log.exists() else 0
+                assert_cancelled(cli, [*args, target], env, server, signum)
+                assert [urlsplit(path).path for path in server.gets[requests:]] == expected
+                assert len(log.read_text().splitlines()) == attempts + len(expected), "unexpected fallback request"
+                assert len(server.calls) == calls
+                assert not output.exists() and not cache.exists()
+
+            requests, calls = len(server.gets), len(server.calls)
+            assert_cancelled(cli, [*args, "-p", "litellm", "-m", "stall", base + "/page"], hosted, server, signum)
+            assert server.gets[requests:] == ["/page"]
+            assert [entry[0] for entry in server.calls[calls:]] == ["/v1/chat/completions"]
+            assert not output.exists() and not cache.exists()
+
+            requests, calls = len(server.gets), len(server.calls)
+            assert_cancelled(cli, [*args, "-p", "litellm", base + "/large-page"],
+                             hosted | {"FIXTURE_STALL_CONFIG": "1"}, server, signum)
+            assert server.gets[requests:] == ["/large-page", "/stall"]
+            assert len(server.calls) == calls
+            assert not output.exists() and not cache.exists()
+
+            calls = len(server.calls)
+            assert_cancelled(cli, ["youtube", *args, "-p", "litellm", "-m", "stall", "abc123-De_f"],
+                             hosted, server, signum)
+            assert [entry[0] for entry in server.calls[calls:]] == ["/v1/chat/completions"]
+            assert not output.exists()
+            assert sorted(entry.suffix for entry in cache.iterdir()) == [".txt"], "only completed comments are cached"
+            for entry in cache.iterdir():
+                entry.unlink()
+            cache.rmdir()
 
 
 def verify(cli):
@@ -182,6 +320,15 @@ def verify(cli):
         assert "Selected: Second Fixture" in streamed.stderr
         listed = json.loads(run(*query, "-i", "--list-candidates", env=configured).stdout)
         assert [entry["title"] for entry in listed["candidates"]] == SET_NAMES
+        fallback = json.loads(run("--list-candidates", "fallback fixture").stdout)
+        assert fallback["candidates"] == [{"title": "Mirror Fixture", "url": base + "/page"}]
+        raw_fallback = run("--json", "--dry-run", "--no-cache", "https://www.mixesdb.com/w/Raw_Fallback")
+        assert json.loads(raw_fallback.stdout)["tracks"][0]["title"].startswith("Raw Fallback")
+        page_args = ["--json", "--dry-run", "--no-cache"]
+        assert json.loads(run(*page_args, base + "/redirect/4").stdout)["status"] == "preview"
+        for path in ("/redirect/5", "/oversized"):
+            failure = run(*page_args, base + path, status=1)
+            assert json.loads(failure.stdout)["error"] == "Could not read the tracklist page within the request limits"
         assert not calls
 
         page = ["--json", "--dry-run", "--no-cache", base + "/page"]
@@ -292,20 +439,8 @@ def verify(cli):
         run(*cached_page, "--no-cache", env=cli_cache)
         assert len(server.gets) == gets + 1
 
-        with subprocess.Popen([cli, *page, "-m", "stall"], env=clean_env | configured,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as process:
-            try:
-                assert server.stalled.wait(timeout=5)
-                process.send_signal(signal.SIGINT)
-                stdout, stderr = process.communicate(timeout=5)
-                assert process.returncode == 130, (process.returncode, stdout, stderr)
-                assert json.loads(stdout)["status"] == "error"
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                server.release.set()
-
 
 if __name__ == "__main__":
-    verify(str(Path(sys.argv[1]).resolve()))
+    cli = str(Path(sys.argv[1]).resolve())
+    verify(cli)
+    verify_cancellation(cli)

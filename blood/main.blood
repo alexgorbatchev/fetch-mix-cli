@@ -224,7 +224,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
     }
     let (candidate, list) = if id.is_empty() {
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "search", percent: 0.0 })?
-        let candidates = discover(query, url)?
+        let candidates = with_cancellation() { cancel => discover(query, url, cancel)? }?
         if flag(matches, "list-candidates") {
             emit(mut progress, ProgressEvent { kind: "complete", phase: "search", percent: 100.0 })?
             return ("${std.json.encode(CandidateList { status: "success", candidates: move candidates })}\n", 0)
@@ -235,10 +235,11 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
         } else { 0u64 }
         let candidate = candidates[index]
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "scrape", percent: 2.0 })?
-        (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, read_tracklist(candidate, cache, config)?)
+        let list = with_cancellation() { cancel => read_tracklist(candidate, cache, config, cancel)? }?
+        (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, move list)
     } else {
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "youtube_comments", percent: 0.0 })?
-        let (title, list) = read_video(id, cache, config, provisioning)?
+        let (title, list) = with_cancellation() { cancel => read_video(id, cache, config, provisioning, cancel)? }?
         let candidate = Candidate { title: move title, url: query.clone() }
         if flag(matches, "list-candidates") {
             emit(mut progress, ProgressEvent { kind: "complete", phase: "youtube_comments", percent: 100.0 })?

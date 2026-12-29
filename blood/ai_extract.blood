@@ -59,10 +59,12 @@ priv fn ai_response(id: str, raw: str) -> AiExtraction fails { std.json.Bad, std
     std.json.decode(message.get("content")?.as_str() ?? "")?
 }
 
-priv fn ai_transport(config: AiConfig, body: str, signals: std.sys.SignalWatcher) -> str
-    needs { std.sys.Process, std.sys.Signals, std.sys.Clock }
+priv fn ai_transport(config: AiConfig, body: str, cancel: std.tasks.CancelSource) -> str
+    needs { std.sys.Process, std.sys.Clock }
     fails { Cancelled, RunError, std.sys.IoError } {
-    check_signal(signals)?
+    check_cancel(cancel)?
+    let timeout = 121_000_000_000u64
+    let limit_error = "AI request exceeded the time or response size limit"
     let curl = std.sys.command("curl")
     // Keep authorization and scraped data out of argv and diagnostics. Curl
     // reads both through stdin; the compact JSON body is escaped one more time
@@ -71,6 +73,7 @@ priv fn ai_transport(config: AiConfig, body: str, signals: std.sys.SignalWatcher
         "--disable", "--silent", "--fail", "--proto", "=http,https", "--globoff",
         "--connect-timeout", "10", "--max-time", "120", "--config", "-",
     ]
+    curl.timeout_ns = timeout
     let input = "url = ${std.json.encode(config.endpoint)}\nheader = \"Content-Type: application/json\"\ndata-binary = ${std.json.encode(body)}\n"
     if config.id == "anthropic" {
         input.push("header = \"anthropic-version: 2023-06-01\"\nheader = ${std.json.encode("x-api-key: ${config.key}")}\n")
@@ -80,24 +83,45 @@ priv fn ai_transport(config: AiConfig, body: str, signals: std.sys.SignalWatcher
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     options.own_group = true
+    check_cancel(cancel)?
+    let start = std.sys.Clock.now()
     let child = std.sys.spawn_io(curl, options)?
     defer std.sys.IoChild.abort(move child)
-    child.write_all(std.bytes.of_str(input))?
+    let request = std.bytes.of_str(input)
+    let size = input.len()
+    let offset = 0u64
+    while offset < size {
+        check_cancel(cancel)?
+        if std.sys.Clock.now() - start >= timeout {
+            fail RunError { message: limit_error.clone() }
+        }
+        // Curl reads its config before making the request. Keep a full stdin
+        // pipe cancellable just like a stalled response pipe.
+        offset += try { child.write_some(request[offset..size])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(25))
+                0u64
+            },
+            error => fail error,
+        }
+    }
     child.close_stdin()
-    let reply = collect_stdout(mut child, { => check_signal(signals)? }, 121_000_000_000,
-        "AI response exceeded the request limits", "AI endpoint request failed")?
+    check_cancel(cancel)?
+    let elapsed = std.sys.Clock.now() - start
+    if elapsed >= timeout { fail RunError { message: limit_error.clone() } }
+    let remaining = timeout - elapsed
+    let reply = collect_stdout(mut child, { => check_cancel(cancel)? }, remaining,
+        limit_error, "AI endpoint request failed")?
     std.bytes.Bytes.into_str_lossy(move reply)
 }
 
-priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>) -> Tracklist
-    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio }
-    fails { Cancelled, std.sys.IoError } {
+priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>, cancel: std.tasks.CancelSource) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Cancelled } {
     let .Some(provider) = config else { return Tracklist {} }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer close_signals(move signals)
     let result: Option<AiExtraction> = try {
-        let reply = ai_transport(provider, ai_body(provider, source, !comment_ids.is_empty()), signals)?
-        check_signal(signals)?
+        let reply = ai_transport(provider, ai_body(provider, source, !comment_ids.is_empty()), cancel)?
+        check_cancel(cancel)?
         .Some(ai_response(provider.id, reply)?)
     } catch {
         Cancelled {} => fail Cancelled {},
@@ -106,7 +130,7 @@ priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>)
         std.json.Bad { .. } => .None,
         std.NotFound {} => .None,
     }
-    check_signal(signals)?
+    check_cancel(cancel)?
     let .Some(extracted) = move result else { return Tracklist {} }
     if !extracted.found { return Tracklist {} }
     if !comment_ids.is_empty() {

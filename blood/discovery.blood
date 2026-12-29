@@ -37,7 +37,9 @@ priv fn http_url(input: str) -> std.url.Url fails { RunError } {
     move url
 }
 
-priv fn get_page(input: str) -> str needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed } {
+priv fn get_page(input: str, cancel: std.tasks.CancelSource) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
+    check_cancel(cancel)?
     let url = http_url(input)?
     let command = std.sys.command("curl")
     command.args = [
@@ -45,12 +47,18 @@ priv fn get_page(input: str) -> str needs { std.sys.Process } fails { RunError, 
         "--proto", "=http,https", "--proto-redir", "=http,https", "--globoff",
         "--max-time", "20", "--compressed", "--", url.href(),
     ]
-    command.timeout_ns = 21000000000u64
-    let output = std.sys.run_bytes(command, MAX_PAGE_BYTES)?
-    if output.timed_out || output.truncated || !(output.status is .Code { code: 0 }) || output.spawn.is_some() {
-        fail RunError { message: "Could not read the tracklist page within the request limits" }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    options.own_group = true
+    let error = "Could not read the tracklist page within the request limits"
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail RunError { message: error.clone() },
+        fault => fail fault,
     }
-    std.text.from_utf8(output.stdout)?
+    defer std.sys.IoChild.abort(move child)
+    let output = collect_stdout(mut child, { => check_cancel(cancel)? }, 21_000_000_000, error, error)?
+    std.bytes.Bytes.into_str(move output)?
 }
 
 priv fn html_to_tracklist(input: str) -> str fails { regex.Refused } {
@@ -107,11 +115,11 @@ priv fn append_query(mut url: str, pairs: Vec<(str, str)>) {
     }
 }
 
-priv fn mixes_candidates(base: str, query: str) -> Vec<Candidate>
-    needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn mixes_candidates(base: str, query: str, cancel: std.tasks.CancelSource) -> Vec<Candidate>
+    needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let endpoint = std.url.resolve(base, "/w/api.php")?.href()
     append_query(mut endpoint, [("action", "query"), ("list", "search"), ("srsearch", query.clone()), ("format", "json")])
-    let response: SearchResponse = std.json.decode(get_page(endpoint)?)?
+    let response: SearchResponse = std.json.decode(get_page(endpoint, cancel)?)?
     let hits: Vec<Candidate> = []
     for item in response.query.search {
         let page = "/w/"
@@ -121,21 +129,34 @@ priv fn mixes_candidates(base: str, query: str) -> Vec<Candidate>
     move hits
 }
 
-priv fn discover(input: str, candidate: str) -> Vec<Candidate>
-    needs { std.sys.Process } fails { RunError } {
+priv fn discover(input: str, candidate: str, cancel: std.tasks.CancelSource) -> Vec<Candidate>
+    needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError } {
+    check_cancel(cancel)?
     if !candidate.is_empty() { return [direct_candidate(candidate)?] }
     if input.starts_with("http://") || input.starts_with("https://") {
         let page = http_url(input)?
         if !blocked_site(page.host) { return [direct_candidate(input)?] }
     }
     let query = query_text(input)
-    let db: Option<Vec<Candidate>> = try mixes_candidates(MIXES_DB, query)
+    let db: Option<Vec<Candidate>> = try { .Some(mixes_candidates(MIXES_DB, query, cancel)?) } catch {
+        Cancelled {} => fail Cancelled {},
+        RunError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    check_cancel(cancel)?
     if db is .Some(hits) && !hits.is_empty() { return move hits }
     let mirrors: Vec<Candidate> = []
     for base in ["https://www.openingtrack.com/wp-json/wp/v2/posts", "https://tracklist.club/wp-json/wp/v2/posts"] {
         let endpoint = base.clone()
         append_query(mut endpoint, [("search", query.clone()), ("per_page", "5")])
-        let raw: Option<str> = try get_page(endpoint)
+        let raw: Option<str> = try { .Some(get_page(endpoint, cancel)?) } catch {
+            Cancelled {} => fail Cancelled {},
+            RunError { .. } => .None,
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
         let .Some(page) = move raw else { continue }
         let decoded: Option<Vec<MirrorPost>> = try std.json.decode(page)
         let .Some(posts) = move decoded else { continue }
@@ -143,11 +164,12 @@ priv fn discover(input: str, candidate: str) -> Vec<Candidate>
             mirrors.push(Candidate { title: html.decode_entities(item.title.rendered), url: item.link.clone() })
         }
     }
+    check_cancel(cancel)?
     move mirrors
 }
 
-priv fn fetch_tracklist_text(candidate: Candidate) -> str
-    needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSource) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let url = http_url(candidate.url)?
     let content = ""
     if (url.host == "www.mixesdb.com" || url.host == "mixesdb.com") && url.path.starts_with("/w/") {
@@ -155,11 +177,16 @@ priv fn fetch_tracklist_text(candidate: Candidate) -> str
         let title = ""
         std.url.decode_component(url.path[3..url.path.len()], mut title)?
         append_query(mut raw_url, [("title", move title), ("action", "raw")])
-        let raw: Option<str> = try get_page(raw_url)
+        let raw: Option<str> = try { .Some(get_page(raw_url, cancel)?) } catch {
+            Cancelled {} => fail Cancelled {},
+            RunError { .. } => .None,
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
         content = raw ?? ""
     }
     if content.trim().is_empty() || std.text.lower(content.trim()).starts_with("<!doctype") {
-        content = html_to_tracklist(get_page(candidate.url)?)?
+        content = html_to_tracklist(get_page(candidate.url, cancel)?)?
     }
     move content
 }
@@ -167,28 +194,32 @@ priv fn fetch_tracklist_text(candidate: Candidate) -> str
 @derive(std.Json)
 priv struct PageSource { setTitle: str, content: str }
 
-priv fn page_tracks(candidate: Candidate, content: str, config: Option<AiConfig>) -> Tracklist
-    needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
-    fails { Cancelled, std.sys.IoError, regex.Refused } {
+priv fn page_tracks(candidate: Candidate, content: str, config: Option<AiConfig>, cancel: std.tasks.CancelSource) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Cancelled, regex.Refused } {
     if config.is_some() && !content.trim().is_empty() {
         let source = std.json.encode(PageSource { setTitle: candidate.title.clone(), content: content.clone() })
-        let extracted = ai_extract(config, source, [])?
+        let extracted = ai_extract(config, source, [], cancel)?
         if !extracted.tracks.is_empty() { return move extracted }
     }
+    check_cancel(cancel)?
     parse_tracklist(content)?
 }
 
-priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig>) -> Tracklist
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig>, cancel: std.tasks.CancelSource) -> Tracklist
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    check_cancel(cancel)?
     let key = raw_cache_name("page:${candidate.url}")
     let content = cached_text(cache, key)
     if !content.is_empty() {
-        let list = page_tracks(candidate, content, config)?
+        let list = page_tracks(candidate, content, config, cancel)?
+        check_cancel(cancel)?
         if !list.tracks.is_empty() { return move list }
     }
-    content = fetch_tracklist_text(candidate)?
-    let list = page_tracks(candidate, content, config)?
+    content = fetch_tracklist_text(candidate, cancel)?
+    let list = page_tracks(candidate, content, config, cancel)?
+    check_cancel(cancel)?
     if list.tracks.is_empty() { fail RunError { message: "No tracks found on the tracklist page" } }
     let _ = store_text(cache, key, content)
     move list
