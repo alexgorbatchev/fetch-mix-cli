@@ -18,6 +18,15 @@ priv fn choose_candidate(candidates: Vec<Candidate>) -> u64
         std.sys.Stdio.write_err_bytes_no_sigpipe("  [${i + 1}] $title\n")?
     }
     std.sys.Stdio.write_err_bytes_no_sigpipe("Choose option (1-${candidates.len()}) [1]: ")?
+    let line = read_prompt_line(signals)?
+    let index = selection_index(line, candidates.len())
+    let title = replace_matches(candidates[index].title, display, " ")
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Selected: $title\n")?
+    index
+}
+
+priv fn read_prompt_line(signals: std.sys.SignalWatcher) -> str
+    needs { std.os.Libc, std.sys.Signals } fails { Cancelled, std.sys.IoError } {
     let input = std.bytes.Bytes.new()
     while input.len() < 64 {
         check_signal(signals)?
@@ -27,11 +36,7 @@ priv fn choose_candidate(candidates: Vec<Candidate>) -> u64
         }
         if done || std.bytes.find_byte(input.view_of(), 0, input.len(), 10u8) < input.len() { break }
     }
-    let line = (std.bytes.Bytes.into_str_lossy(move input).split("\n")).get_cloned(0) ?? ""
-    let index = selection_index(line, candidates.len())
-    let title = replace_matches(candidates[index].title, display, " ")
-    std.sys.Stdio.write_err_bytes_no_sigpipe("Selected: $title\n")?
-    index
+    (std.bytes.Bytes.into_str_lossy(move input).split("\n")).get_cloned(0) ?? ""
 }
 
 test "candidate selection is one-based and defaults on invalid input" {

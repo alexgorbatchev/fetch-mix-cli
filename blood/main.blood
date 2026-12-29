@@ -25,8 +25,10 @@ priv struct MixResult {
     error: str = ""
 }
 
+priv const VERSION: str = "2.2.0"
+
 priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
-    let spec = cli.with_version(cli.root("fetch-mix", "Discover DJ set tracklists and build resumable numbered playlists"), "2.2.0")
+    let spec = cli.with_version(cli.root("fetch-mix", "Discover DJ set tracklists and build resumable numbered playlists"), VERSION)
     let _ = cli.default_sub(mut spec, cli.ROOT_CMD, "")
     let ai = cli.sub_aliased(mut spec, cli.ROOT_CMD, "ai", ["providers", "models"], "Inspect AI providers")
     let _ = cli.default_sub(mut spec, ai, "")
@@ -35,6 +37,19 @@ priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
     let _ = cli.arg(mut spec, inspect, "provider", .Maybe, cli.Attrs {
         role: .Positional { value_name: "ID OR NAME" }, help: "Provider ID or display name from ai list",
     })
+    let deps = cli.sub_aliased(mut spec, cli.ROOT_CMD, "dependencies", ["deps"], "Manage external executables")
+    let _ = cli.default_sub(mut spec, deps, "")
+    let _ = cli.sub_aliased(mut spec, deps, "verify", ["check", "status"], "Verify required executables and versions")
+    let install = cli.sub_aliased(mut spec, deps, "install", ["add", "get"], "Install named or missing dependencies")
+    let update = cli.sub_aliased(mut spec, deps, "update", ["upgrade"], "Update named or all dependencies")
+    for cmd in [install, update] {
+        let _ = cli.arg(mut spec, cmd, "dependency", .Many, cli.Attrs {
+            role: .Positional { value_name: "DEPENDENCY" }, help: "fetch-track, yt-dlp, or ffmpeg",
+        })
+    }
+    let self_cmd = cli.sub_aliased(mut spec, cli.ROOT_CMD, "self", [], "Manage this executable")
+    let _ = cli.default_sub(mut spec, self_cmd, "")
+    let _ = cli.sub_aliased(mut spec, self_cmd, "upgrade", [], "Update from the Blood release channel")
     let video = cli.sub_aliased(mut spec, cli.ROOT_CMD, "youtube", ["yt"], "Extract a tracklist from a YouTube video's comments")
     let _ = cli.arg(mut spec, video, "video", .One, cli.Attrs {
         role: .Positional { value_name: "URL OR ID" }, help: "YouTube URL or 11-character video ID",
@@ -45,6 +60,7 @@ priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
     })
     for (name, help) in [
         ("json", "Print a structured result"),
+        ("auto-install", "Install missing dependencies without prompting"),
         ("list-candidates", "List matching sources without reading their tracklists"),
         ("dry-run", "Preview tracks without writing audio or a playlist"),
         ("no-cache", "Disable tracklist caching"),
@@ -198,6 +214,14 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
     let cache = cache_directory(flag(matches, "no-cache"))
     let id = if url.is_empty() { video_id(query) } else { "" }
     if explicit_video && id.is_empty() { fail RunError { message: "Expected a YouTube URL or 11-character video ID" } }
+    let preview = flag(matches, "dry-run")
+    let may_install = !preview && !flag(matches, "list-candidates")
+    let provisioning = Provisioning {
+        may_install,
+        auto_install: may_install && flag(matches, "auto-install"),
+        prompt: may_install && mode != .Agent && !flag(matches, "json")
+            && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2),
+    }
     let (candidate, list) = if id.is_empty() {
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "search", percent: 0.0 })?
         let candidates = discover(query, url)?
@@ -214,7 +238,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
         (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, read_tracklist(candidate, cache, config)?)
     } else {
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "youtube_comments", percent: 0.0 })?
-        let (title, list) = read_video(id, cache, config)?
+        let (title, list) = read_video(id, cache, config, provisioning)?
         let candidate = Candidate { title: move title, url: query.clone() }
         if flag(matches, "list-candidates") {
             emit(mut progress, ProgressEvent { kind: "complete", phase: "youtube_comments", percent: 100.0 })?
@@ -223,7 +247,6 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
         (move candidate, move list)
     }
     let directory = output_directory(option(matches, "out-dir"), candidate.title)
-    let preview = flag(matches, "dry-run")
     let manifest = if preview {
         let planned = plan_manifest(directory, candidate.title, list, "planned", std.time.format_rfc3339(std.sys.Clock.wall()))
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "dry_run", percent: 10.0 })?
@@ -238,7 +261,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
         }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer close_signals(move signals)
-        acquire(directory, candidate.title, list, settings, signals, mut progress)?
+        acquire(directory, candidate.title, list, settings, provisioning, signals, mut progress)?
     }
     let phase = if preview { "dry_run" } else { "complete" }
     emit(mut progress, ProgressEvent {
@@ -253,11 +276,30 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
     }
 }
 
+priv fn maintenance(matches: cli.Matches, active: cli.CmdId, mode: cli_command_kit.Mode) -> (str, u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if matches.spec.command_name(active) == "dependencies" {
+        let command = cli.chosen(matches, active)
+        let action = matches.spec.command_name(command).clone()
+        if !(action is "install" | "update") { action = "verify" }
+        let names = if action == "verify" { [] } else { cli.texts(matches, command, "dependency") }
+        return dependency_command(action, names, flag(matches, "json"), mode)
+    }
+    let command = cli.chosen(matches, active)
+    if matches.spec.command_name(command) != "upgrade" { return (cli.help(matches.spec, active, .Long), 0) }
+    self_upgrade(flag(matches, "json"), mode)
+}
+
 priv fn domain(matches: cli.Matches, mode: cli_command_kit.Mode) -> u8
     needs {
         std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     } {
+    let active = cli.chosen(matches, cli.ROOT_CMD)
+    if matches.spec.command_name(active) is "dependencies" | "self" {
+        let (output, code) = maintenance(matches, active, mode)
+        return try { std.sys.Stdio.write_out_no_sigpipe(output)?; code } catch { std.sys.IoError { .. } => 1 }
+    }
     let target = option(matches, "progress-target").trim().clone()
     if target.is_empty() { target = option(matches, "progress-socket").trim().clone() }
     if target.is_empty() { target = (std.sys.Env.var("FETCH_MIX_PROGRESS_TARGET") ?? "").trim().clone() }

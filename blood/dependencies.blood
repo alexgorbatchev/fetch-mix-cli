@@ -1,0 +1,272 @@
+namespace fetch_mix_cli
+
+priv fn required_tools() -> Vec<cli_deps.Dependency> {
+    [
+        cli_deps.Dependency { name: "fetch-track", minimum: "1.4.0" },
+        cli_deps.Dependency { name: "yt-dlp", minimum: "2024.08.01" },
+        cli_deps.Dependency { name: "ffmpeg", minimum: "4.4", version_args: ["-version"] },
+    ]
+}
+
+priv fn managed_directory() -> str needs { std.sys.Env } fails { RunError } {
+    try { cli_deps.managed_bin_dir("fetch-mix")? } catch {
+        err => fail RunError { message: "Cannot resolve fetch-mix managed directory: $err" },
+    }
+}
+
+priv fn probe_tool(dep: cli_deps.Dependency, directory: str) -> cli_deps.Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
+    try { cli_deps.verify(dep, directory)? } catch {
+        err => fail RunError { message: "${dep.name}: $err" },
+    }
+}
+
+priv fn fetch_track_channel() -> cli_deps.Channel needs { std.sys.Env } fails { RunError } {
+    let base = (std.sys.Env.var("FETCH_TRACK_RUST_RELEASE_BASE_URL") ?? "").trim().clone()
+    let owner = (std.sys.Env.var("FETCH_TRACK_RUST_RELEASE_OWNER") ?? "").trim().clone()
+    let repo = (std.sys.Env.var("FETCH_TRACK_RUST_RELEASE_REPO") ?? "").trim().clone()
+    if base.is_empty() && owner.is_empty() && repo.is_empty() {
+        return cli_deps.Channel { owner: "alexgorbatchev", repository: "fetch-track-cli" }
+    }
+    if base.is_empty() || owner.is_empty() || repo.is_empty() {
+        fail RunError { message: "FETCH_TRACK_RUST_RELEASE_BASE_URL, OWNER and REPO must all be configured" }
+    }
+    cli_deps.Channel { base: move base, owner: move owner, repository: move repo }
+}
+
+priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { Cancelled, RunError, std.sys.IoError } {
+    check_signal(signals)?
+    let problem = try {
+        let configured = dep.clone()
+        configured.installer = match dep.name {
+            "fetch-track" => {
+                let channel = fetch_track_channel()?
+                let tag = cli_deps.latest_tag(channel)?
+                .Release(cli_deps.standard_release(channel, tag, "fetch-track", dep.name,
+                    cli_deps.host_platform()?, .Manifest("checksums.txt"))?)
+            },
+            "yt-dlp" => {
+                let channel = cli_deps.Channel { owner: "yt-dlp", repository: "yt-dlp" }
+                let tag = cli_deps.latest_tag(channel)?
+                .Release(cli_deps.yt_dlp_release(channel, tag, cli_deps.host_platform()?))
+            },
+            _ => .Package { name: "ffmpeg" },
+        }
+        check_signal(signals)?
+        if update {
+            let _ = cli_deps.update(configured, directory, .AllowInstall)?
+        } else {
+            let _ = cli_deps.install(configured, directory, .AllowInstall)?
+        }
+        ""
+    } catch {
+        Cancelled {} => fail Cancelled {},
+        RunError { message } => move message,
+        std.sys.IoError { kind, .. } => kind.message(),
+        err => "$err",
+    }
+    check_signal(signals)?
+    if !problem.is_empty() { fail RunError { message: "${dep.name}: $problem" } }
+}
+
+@derive(Copy)
+priv struct Provisioning { may_install: bool, auto_install: bool, prompt: bool }
+
+priv fn installation_consent(missing: str, policy: Provisioning, signals: std.sys.SignalWatcher) -> bool
+    needs { std.os.Libc, std.sys.Signals, std.sys.Stdio } fails { Cancelled, std.sys.IoError } {
+    if policy.auto_install { return true }
+    if !policy.prompt { return false }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Missing or outdated dependencies: $missing\nInstall these dependencies? [y/N] ")?
+    let line = read_prompt_line(signals)?
+    check_signal(signals)?
+    let answer = std.text.ascii_lower_str(line.trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn preflight(tools: Vec<cli_deps.Dependency>, policy: Provisioning, signals: std.sys.SignalWatcher) -> Vec<cli_deps.Report>
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError } {
+    let directory = managed_directory()?
+    let reports: Vec<cli_deps.Report> = []
+    let missing: Vec<str> = []
+    for dep in tools {
+        check_signal(signals)?
+        let report = probe_tool(dep, directory)?
+        if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
+        reports.push(move report)
+    }
+    check_signal(signals)?
+    if missing.is_empty() { return move reports }
+    let names = std.text.join(missing, ", ")
+    if !installation_consent(names, policy, signals)? {
+        let hint = if policy.may_install { " or use --auto-install" } else { "" }
+        fail RunError { message: "Unsatisfied dependencies: $names. Run fetch-mix dependencies install$hint." }
+    }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Installing dependencies: $names\n")?
+    let failures = ""
+    for i in 0u64..tools.len() {
+        if reports[i].satisfied() { continue }
+        let dep = tools[i]
+        try {
+            change_tool(dep, directory, false, signals)?
+            reports[i] = probe_tool(dep, directory)?
+            if !reports[i].satisfied() { fail RunError { message: "${dep.name} remains unsatisfied" } }
+            std.sys.Stdio.write_err_bytes_no_sigpipe("installed: ${dep.name}\n")?
+        } catch {
+            RunError { message } => append_problem(mut failures, message),
+            _ => ?,
+        }
+    }
+    if !failures.is_empty() { fail RunError { message: move failures } }
+    move reports
+}
+
+priv fn append_problem(mut output: str, problem: str) {
+    if !output.is_empty() { output.push("\n") }
+    output.push(problem)
+}
+
+@derive(std.Json)
+priv struct DependencyRecord {
+    name: str
+    min_version: str
+    detected_version: str
+    installed: bool
+    satisfied: bool
+    @std.Json(omit_empty)
+    error: str
+}
+
+@derive(std.Json)
+priv struct DependencyOutcome {
+    status: str = "ok"
+    dependencies: Vec<DependencyRecord> = []
+    changed: Vec<str> = []
+    @std.Json(omit_empty)
+    error: str = ""
+}
+
+priv fn dependency_record(report: cli_deps.Report) -> DependencyRecord {
+    let error = match report.status {
+        .Missing => "not found in PATH or the managed directory",
+        .Unreadable => "could not determine the installed version",
+        .Outdated => "requires version ${report.minimum} or newer",
+        .Ready => "",
+    }
+    DependencyRecord {
+        name: report.name.clone(), min_version: report.minimum.clone(), detected_version: (report.version ?? "").clone(),
+        installed: report.path.is_some(), satisfied: report.satisfied(), error: move error,
+    }
+}
+
+priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut result: DependencyOutcome)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError } {
+    let directory = managed_directory()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let tools = required_tools()
+    let update = action == "update"
+    if action != "verify" {
+        let requested = names.clone()
+        if requested.is_empty() {
+            for dep in tools { requested.push(dep.name.clone()) }
+        }
+        let seen: Vec<str> = []
+        for name in requested {
+            check_signal(signals)?
+            if seen.contains(name) { continue }
+            seen.push(name.clone())
+            let selected: Option<cli_deps.Dependency> = .None
+            for dep in tools {
+                if dep.name == name { selected = .Some(dep.clone()); break }
+            }
+            let .Some(dep) = move selected else {
+                append_problem(mut result.error, "Unknown dependency: $name")
+                continue
+            }
+            if !update && names.is_empty() && probe_tool(dep, directory)?.satisfied() { continue }
+            try {
+                change_tool(dep, directory, update, signals)?
+                result.changed.push(name.clone())
+            } catch {
+                RunError { message } => append_problem(mut result.error, message),
+                _ => ?,
+            }
+        }
+    }
+    if action == "verify" || machine {
+        let missing: Vec<str> = []
+        for dep in tools {
+            check_signal(signals)?
+            let report = probe_tool(dep, directory)?
+            if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
+            result.dependencies.push(dependency_record(report))
+        }
+        if !missing.is_empty() {
+            append_problem(mut result.error, "Unsatisfied dependencies: ${std.text.join(missing, ", ")}")
+        }
+    }
+    check_signal(signals)?
+}
+
+priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cli_command_kit.Mode) -> (str, u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let result = DependencyOutcome {}
+    let cancelled = try {
+        dependency_outcome(action, names, machine, mut result)?
+        false
+    } catch {
+        Cancelled {} => { append_problem(mut result.error, "Cancelled"); true },
+        RunError { message } => { append_problem(mut result.error, message); false },
+        std.sys.IoError { kind, .. } => { append_problem(mut result.error, kind.message()); false },
+    }
+    let code = if cancelled { 130u8 } else if result.error.is_empty() { 0u8 } else { 1u8 }
+    if code != 0 { result.status = "error" }
+    if machine { return ("${std.json.encode(result)}\n", code) }
+    let output = ""
+    if action == "verify" {
+        for record in result.dependencies {
+            let version = if record.detected_version.is_empty() { "unknown" } else { record.detected_version.clone() }
+            let name = record.name
+            let min = record.min_version
+            output.push(if mode == .Agent {
+                if record.satisfied { "$name: ok (version $version, min $min)\n" }
+                else if !record.installed { "$name: missing\n" }
+                else { "$name: fail (version $version, min $min)\n" }
+            } else if record.satisfied {
+                "$name: $version (min $min) [OK]\n"
+            } else if !record.installed {
+                "$name: missing in PATH [FAIL] - ${record.error}\n"
+            } else {
+                "$name: $version (min $min) [FAIL] - ${record.error}\n"
+            })
+        }
+        if mode == .Agent { output.push("status: ${result.status}\n") }
+        else if code == 0 { output.push("\nAll required dependencies are installed and operational.\n") }
+    } else {
+        let done = if action == "update" { "updated" } else { "installed" }
+        for name in result.changed {
+            output.push(if mode == .Agent { "OK: $done $name\n" } else { "[OK] $name $done successfully.\n" })
+        }
+        if code == 0 && result.changed.is_empty() {
+            output.push(if mode == .Agent { "status: satisfied\n" } else { "All dependencies are already satisfied.\n" })
+        }
+    }
+    if code != 0 {
+        let _ = std.sys.Stdio.write_err_bytes_no_sigpipe(cli_command_kit.failure(mode, result.error).text) ?? ()
+    }
+    (move output, code)
+}
+
+@derive(std.Json)
+priv struct UpgradeOutcome { status: str = "error", version: str, error: str }
+
+priv fn self_upgrade(machine: bool, mode: cli_command_kit.Mode) -> (str, u8) needs { std.sys.Stdio } {
+    let message = "Self-update is unavailable in this build without a Blood release channel."
+    if machine { return ("${std.json.encode(UpgradeOutcome { version: VERSION, error: move message })}\n", 1) }
+    let _ = std.sys.Stdio.write_err_bytes_no_sigpipe(cli_command_kit.failure(mode, message).text) ?? ()
+    ("", 1)
+}

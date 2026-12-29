@@ -84,26 +84,8 @@ priv fn ai_transport(config: AiConfig, body: str, signals: std.sys.SignalWatcher
     defer std.sys.IoChild.abort(move child)
     child.write_all(std.bytes.of_str(input))?
     child.close_stdin()
-    let bytes = std.bytes.Bytes.new()
-    let start = std.sys.Clock.now()
-    let eof = false
-    loop {
-        check_signal(signals)?
-        if std.sys.Clock.now() - start >= 121_000_000_000u64 || bytes.len() > MAX_PAGE_BYTES {
-            fail RunError { message: "AI response exceeded the request limits" }
-        }
-        if !eof {
-            eof = try { child.read_stdout_within(mut bytes, 50_000_000)? == 0 } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => false,
-                error => fail error,
-            }
-            continue
-        }
-        if child.wait_within(50_000_000)? is .Some(status) {
-            if status is .Code { code: 0 } { return std.bytes.Bytes.into_str_lossy(move bytes) }
-            fail RunError { message: "AI endpoint request failed" }
-        }
-    }
+    let reply = collect_stdout(mut child, signals, 121_000_000_000, "AI response exceeded the request limits", "AI endpoint request failed")?
+    std.bytes.Bytes.into_str_lossy(move reply)
 }
 
 priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>) -> Tracklist

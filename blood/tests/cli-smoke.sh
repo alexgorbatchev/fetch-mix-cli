@@ -94,7 +94,11 @@ test -n "$output"
 ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:duration=0.05' "$output/$1.wav"
 jq -cn --arg path "$output/$1.wav" '{"type":"complete","result":{"path":$path,"duration_seconds":0.05,"bandwidth_hz":22050,"bandwidth_rating":"fixture"}}'
 FIXTURE
-chmod +x "$tmp/bin/fetch-track"
+cat > "$tmp/bin/yt-dlp" <<'FIXTURE'
+#!/bin/sh
+test "${1:-}" = --version && printf '2026.01.01\n'
+FIXTURE
+chmod +x "$tmp/bin/fetch-track" "$tmp/bin/yt-dlp"
 export PATH="$tmp/bin:$PATH"
 export FETCH_MIX_FIXTURE_LOG="$tmp/fixture.log"
 export FETCH_MIX_FAIL_SECOND=1
@@ -240,6 +244,7 @@ NATIVE_FIXTURE
         "$cli" --json --no-cache --skip-verify --skip-metadata --sources youtube --out-dir "$tmp/native" \
         "http://127.0.0.1:$(cat "$tmp/port")/native-set.html" >"$tmp/native.json"
     jq -e '.status == "success" and (.tracks | length) == 1 and .tracks[0].status == "completed"' "$tmp/native.json" >/dev/null
+    cmp "$tmp/source.flac" "$tmp/native/01 - Ada - First.flac"
     ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$tmp/native/01 - Ada - First.flac" | grep -qx flac
 fi
 

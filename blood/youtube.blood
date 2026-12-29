@@ -37,26 +37,28 @@ priv fn video_id(input: str) -> str {
     if valid_video_id(id) { move id } else { "" }
 }
 
-priv fn fetch_comments(id: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed } {
-    let executable = try {
-        let dep = cli_deps.Dependency { name: "yt-dlp", minimum: "2024.08.01" }
-        cli_deps.executable(dep, cli_deps.managed_bin_dir("fetch-mix")?)?
-    } catch {
-        _ => fail RunError { message: "yt-dlp 2024.08.01 or newer is required to read YouTube comments" },
-    }
+priv fn fetch_comments(id: str, policy: Provisioning) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let tools = preflight([required_tools()[1].clone()], policy, signals)?
+    let executable = tools[0].path ?? ""
     let command = std.sys.command(executable)
     command.args = [
         "--ignore-config", "--no-playlist", "--write-comments", "--skip-download", "--dump-json",
         "--extractor-args", "youtube:max-comments=200,comment_sort=top", "--no-update",
         "--", "https://www.youtube.com/watch?v=$id",
     ]
-    std.sys.timeout(mut command, 90_000_000_000)
-    let raw = std.sys.run_bytes(command, MAX_PAGE_BYTES)?
-    if raw.timed_out || raw.truncated || raw.spawn.is_some() || !(raw.status is .Code { code: 0 }) {
-        fail RunError { message: "Could not read YouTube comments within the request limits" }
-    }
-    std.text.from_utf8(raw.stdout)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let raw = collect_stdout(mut child, signals, 90_000_000_000,
+        "YouTube comments exceeded the request limits", "Could not read YouTube comments")?
+    std.bytes.Bytes.into_str(move raw)?
 }
 
 priv fn best_comment(info: VideoInfo) -> Tracklist fails { regex.Refused } {
@@ -121,14 +123,14 @@ priv fn cached_video_tracks(cache: str, name: str, id: str) -> Option<CachedVide
     .Some(move value)
 }
 
-priv fn read_video_info(id: str, cache: str) -> VideoInfo
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { RunError, std.sys.IoError, std.Malformed } {
+priv fn read_video_info(id: str, cache: str, policy: Provisioning) -> VideoInfo
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     let name = raw_cache_name("youtube:$id")
     let cached: Option<VideoInfo> = try std.json.decode(cached_text(cache, name))
     if cached is .Some(info) && !info.comments.is_empty() { return move info }
 
-    let raw = fetch_comments(id)?
+    let raw = fetch_comments(id, policy)?
     let info: VideoInfo = try { std.json.decode(raw)? } catch {
         std.json.Bad { .. } => fail RunError { message: "yt-dlp returned invalid YouTube comment data" },
     }
@@ -137,15 +139,15 @@ priv fn read_video_info(id: str, cache: str) -> VideoInfo
     move info
 }
 
-priv fn read_video(id: str, cache: str, config: Option<AiConfig>) -> (str, Tracklist)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provisioning) -> (str, Tracklist)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let name = "yt_tracks_$id.json"
     if cached_video_tracks(cache, name, id) is .Some(cached) {
         return (move cached.videoTitle, Tracklist { tracks: move cached.tracks, skipped: move cached.skippedItems })
     }
 
-    let info = read_video_info(id, cache)?
+    let info = read_video_info(id, cache, policy)?
     let title = if info.title.is_empty() { "YouTube $id" } else { info.title.clone() }
     let extracted = extract_comment_tracks(info, config)?
     if !extracted.tracks.is_empty() {

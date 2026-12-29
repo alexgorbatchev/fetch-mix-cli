@@ -19,6 +19,7 @@ test:
 smoke: build
     tests/cli-smoke.sh ./bin/fetch-mix
     python3 tests/workflows.py ./bin/fetch-mix
+    python3 tests/provision.py ./bin/fetch-mix
 
 check: typecheck lint test smoke
 

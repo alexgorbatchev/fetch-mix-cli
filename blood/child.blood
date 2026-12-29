@@ -13,6 +13,33 @@ priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signa
     }
 }
 
+priv fn collect_stdout(mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, timeout: u64,
+    limit_error: str, exit_error: str) -> std.bytes.Bytes
+    needs { std.sys.Clock, std.sys.Signals }
+    fails { Cancelled, RunError, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let eof = false
+    loop {
+        check_signal(signals)?
+        if std.sys.Clock.now() - start >= timeout || bytes.len() > MAX_PAGE_BYTES {
+            fail RunError { message: limit_error.clone() }
+        }
+        if !eof {
+            eof = try { child.read_stdout_within(mut bytes, 50_000_000)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+            continue
+        }
+        if child.wait_within(50_000_000)? is .Some(status) {
+            check_signal(signals)?
+            if status is .Code { code: 0 } { return move bytes }
+            fail RunError { message: exit_error.clone() }
+        }
+    }
+}
+
 @derive(std.Json)
 priv struct ChildProgress {
     @std.Json(rename: "type")
