@@ -15,6 +15,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+AGENT=0 COLUMNS=96 "$cli" --help >"$tmp/root-help"
+grep -Fq 'youtube, yt <URL OR ID>' "$tmp/root-help"
+grep -Fq 'completion <SHELL>' "$tmp/root-help"
+grep -Fxq 'Use "fetch-mix [command] --help" for more information about a command.' "$tmp/root-help"
+AGENT=0 COLUMNS=96 "$cli" ai --help >"$tmp/ai-help"
+grep -Fq 'inspect, show, get [ID OR NAME]' "$tmp/ai-help"
+grep -Fxq 'Use "fetch-mix ai [command] --help" for more information about a command.' "$tmp/ai-help"
+
 printf '<h1>Tracklist</h1><p>[00:00] Ada - First</p><p>[05:23] Lin - Second</p>\n' > "$tmp/loopback-set.html"
 python3 - "$tmp" <<'PY' &
 import functools
