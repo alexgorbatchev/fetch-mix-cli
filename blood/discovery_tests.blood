@@ -1,0 +1,19 @@
+namespace fetch_mix_cli
+
+test "html tracklists preserve nested headings and ignore page chrome" {
+    let list = parse_tracklist(html_to_tracklist("<nav>Before - Ignored</nav><h2>Tracklist</h2><h3>Disc One</h3><p>01. Alpha &amp; Beta - First</p><script>Script - Ignored</script><li>[02:00] Other – Last</li><h2>Related mixes</h2><p>After - Ignored</p>")?)?
+    assert list.tracks.len() == 2
+    assert list.tracks[0].artist == "Alpha & Beta"
+    assert list.tracks[1].timestamp == "02:00"
+}
+
+test "discovery distinguishes direct pages from search-only addresses" {
+    assert direct_candidate("http://127.0.0.1:4000/synthetic-dj_set.html")?.title == "Synthetic Dj Set"
+    assert query_text("https://www.1001tracklists.com/tracklist/123/a-synthetic-set.html") == "a synthetic set"
+    assert query_text("synthetic query") == "synthetic query"
+    let bad = try {
+        let _ = http_url("https://user@example.com/set")?
+        false
+    } catch { RunError { .. } => true }
+    assert bad
+}

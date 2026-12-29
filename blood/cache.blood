@@ -1,0 +1,37 @@
+namespace fetch_mix_cli
+
+priv fn cache_directory(disabled: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    if disabled { return "" }
+    let dev = std.text.lower((std.sys.Env.var("FETCH_MIX_DEV") ?? "").trim())
+    let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(".tmp")
+    let local = metadata is .Some(info) && info.kind == .Dir
+    if dev == "1" || dev == "true" || local { return ".tmp/fetch-mix-blood" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = match std.os.target() {
+        .MacOs => if home.is_empty() { "" } else { std.path.join(home, "Library/Caches") },
+        .Windows => std.sys.Env.var("LOCALAPPDATA") ?? "",
+        _ => std.sys.Env.var_non_empty("XDG_CACHE_HOME")
+            ?? if home.is_empty() { "" } else { std.path.join(home, ".cache") },
+    }
+    if base.is_empty() { ".tmp/fetch-mix-blood" } else { std.path.join(base, "fetch-mix-blood") }
+}
+
+priv fn cache_file(directory: str, key: str) -> str {
+    std.path.join(directory, "${std.enc.hex_32(std.hash.blake3(key))}.txt")
+}
+
+priv fn cached_text(directory: str, key: str) -> str needs { std.sys.Fs } {
+    if directory.is_empty() { return "" }
+    let cached: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(cache_file(directory, key), MAX_PAGE_BYTES)
+    let .Some(content) = move cached else { return "" }
+    std.text.from_utf8_slice(content.view_of()) ?? ""
+}
+
+priv fn store_text(directory: str, key: str, content: str) -> bool needs { std.sys.Fs } {
+    if directory.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.write_atomic(cache_file(directory, key), content)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

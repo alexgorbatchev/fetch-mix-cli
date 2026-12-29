@@ -1,0 +1,24 @@
+namespace fetch_mix_cli
+
+@derive(std.Json)
+pub struct Track {
+    artist: str
+    title: str
+    rawString: str
+    @std.Json(omit_empty)
+    timestamp: str = ""
+}
+
+@derive(std.Json)
+pub struct SkippedItem {
+    @std.Json(omit_empty)
+    timestamp: str = ""
+    rawText: str
+    @std.Json(omit_empty)
+    reason: str = ""
+}
+
+pub struct Tracklist {
+    tracks: Vec<Track> = []
+    skipped: Vec<SkippedItem> = []
+}

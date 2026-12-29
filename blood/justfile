@@ -1,0 +1,25 @@
+set shell := ["sh", "-eu", "-c"]
+
+setup:
+    blood pkg lock
+
+build:
+    mkdir -p bin
+    blood --frozen build -o bin/fetch-mix
+
+typecheck:
+    blood --frozen check
+
+lint:
+    blood --frozen lint
+
+test:
+    blood --frozen test --guard
+
+smoke: build
+    tests/cli-smoke.sh ./bin/fetch-mix
+
+check: typecheck lint test smoke
+
+run *args: build
+    ./bin/fetch-mix {{ args }}

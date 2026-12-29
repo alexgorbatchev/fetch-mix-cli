@@ -1,0 +1,40 @@
+namespace fetch_mix_cli
+
+priv fn plan(input: str) -> Manifest fails { regex.Refused } {
+    let tracks = parse_tracklist(input)?
+    plan_manifest("/new/mix", "Fixture Set", tracks, "pending", "2026-01-01T00:00:00Z")
+}
+
+test "resume preserves completed artifacts and rejects changed track identity" {
+    let previous = plan("01:00 Alpha - One\n02:00 Beta - Two")?
+    previous.tracks[0].status = "completed"
+    previous.tracks[0].actualFile = "01. Alpha - One.wav"
+    previous.tracks[0].qualityRating = "good"
+    let raw = std.json.encode(previous)
+    assert raw.contains("\"actualFile\":\"01. Alpha - One.wav\"")
+    let resumed = resume_manifest(raw, plan("01:00 Alpha - One\n02:00 Beta - Two")?)?
+    assert resumed.tracks[0].actualFile == "01. Alpha - One.wav"
+    assert resumed.tracks[0].qualityRating == "good"
+    let changed = try {
+        let _ = resume_manifest(raw, plan("01:00 Alpha - Renamed\n02:00 Beta - Two")?)?
+        false
+    } catch { RunError { .. } => true, _ => ? }
+    assert changed
+}
+
+test "resume rejects malformed JSON and external artifact paths" {
+    let original = plan("Alpha - One")?
+    for name in ["../outside.wav", "/outside.wav", "C:outside.wav", "..\\outside.wav"] {
+        original.tracks[0].actualFile = name.clone()
+        let bad = try {
+            let _ = resume_manifest(std.json.encode(original), plan("Alpha - One")?)?
+            false
+        } catch { RunError { .. } => true, _ => ? }
+        assert bad
+    }
+    let corrupt = try {
+        let _ = resume_manifest("{", plan("Alpha - One")?)?
+        false
+    } catch { RunError { .. } => true, _ => ? }
+    assert corrupt
+}

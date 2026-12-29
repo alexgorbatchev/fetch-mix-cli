@@ -1,0 +1,321 @@
+namespace fetch_mix_cli
+
+@derive(std.Json)
+priv struct TrackResult {
+    index: u64
+    artist: str
+    title: str
+    @std.Json(omit_empty)
+    timestamp: str = ""
+    status: str
+    @std.Json(omit_empty)
+    output_file: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct MixResult {
+    status: str
+    title: str = ""
+    source_url: str = ""
+    tracks: Vec<TrackResult> = []
+    skipped: Vec<SkippedItem> = []
+    @std.Json(omit_empty)
+    error: str = ""
+}
+
+priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
+    let spec = cli.with_version(cli.root("fetch-mix", "Discover DJ set tracklists and build resumable numbered playlists"), "2.2.0")
+    let _ = cli.default_sub(mut spec, cli.ROOT_CMD, "")
+    let video = cli.sub_aliased(mut spec, cli.ROOT_CMD, "youtube", ["yt"], "Extract a tracklist from a YouTube video's comments")
+    let _ = cli.arg(mut spec, video, "video", .One, cli.Attrs {
+        role: .Positional { value_name: "URL OR ID" }, help: "YouTube URL or 11-character video ID",
+    })
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "query", .Many, cli.Attrs {
+        role: .Positional { value_name: "QUERY OR URL" },
+        help: "Mix search query or tracklist URL",
+    })
+    for (name, help) in [
+        ("json", "Print a structured result"),
+        ("list-candidates", "List matching sources without reading their tracklists"),
+        ("dry-run", "Preview tracks without writing audio or a playlist"),
+        ("no-cache", "Disable tracklist caching"),
+        ("skip-verify", "Skip downloaded audio quality checks"),
+        ("skip-metadata", "Skip metadata and cover art"),
+        ("verbose", "Show downloader diagnostics"),
+    ] {
+        let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), .Toggle, cli.Attrs { role: .Flag {}, help: help.clone() })
+    }
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "out-dir", .Maybe, cli.Attrs {
+        role: .Option { short: "o", value_name: "PATH" },
+        help: "Directory for the mix and playlist",
+        complete: "dirs",
+    })
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "candidate-url", .Maybe, cli.Attrs {
+        role: .Option { value_name: "URL" },
+        help: "Use this exact tracklist URL",
+    })
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "sources", .Maybe, cli.Attrs {
+        role: .Option { short: "s", default: .Some("youtube,soundcloud") },
+        help: "Comma-separated track search sources: youtube, soundcloud, bandcamp",
+    })
+    for (name, help) in [
+        ("progress-target", "Stream NDJSON to stdout, stderr, unix://, tcp:// or fd://"),
+        ("progress-socket", "Alias target used when --progress-target is absent"),
+    ] {
+        let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), .Maybe, cli.Attrs {
+            role: .Option { value_name: "TARGET" }, help: help.clone(),
+        })
+    }
+    cli_command_kit.setup(move spec, cli_command_kit.Options {
+        skill: .Some(cli_command_kit.SkillSource { repository: "alexgorbatchev/fetch-mix-cli", branch: "main" }),
+    })?
+}
+
+priv fn option(matches: cli.Matches, name: str) -> str {
+    cli.texts(matches, cli.ROOT_CMD, name).get_cloned(0) ?? ""
+}
+
+priv fn flag(matches: cli.Matches, name: str) -> bool { option(matches, name) == "true" }
+
+priv fn output_directory(requested: str, title: str) -> str {
+    if !requested.is_empty() && requested != "." { return requested.clone() }
+    let name = file_label(title)
+    if name == "." || name == ".." || name.is_empty() { "Downloaded DJ Set" } else { move name }
+}
+
+priv fn result_from_manifest(manifest: Manifest, source: str, preview: bool) -> MixResult {
+    let tracks: Vec<TrackResult> = []
+    let status = if preview { "preview" } else { "success" }
+    for entry in manifest.tracks {
+        if entry.status == "failed" { status = "partial" }
+        let file = if entry.actualFile.is_empty() { "" } else { std.path.join(manifest.targetDir, entry.actualFile) }
+        tracks.push(TrackResult {
+            index: entry.index, artist: entry.artist.clone(), title: entry.title.clone(),
+            timestamp: entry.timestamp.clone(), status: entry.status.clone(),
+            output_file: move file, error: entry.error.clone(),
+        })
+    }
+    let skipped: Vec<SkippedItem> = []
+    for item in manifest.skipped {
+        skipped.push(SkippedItem { timestamp: item.timestamp.clone(), rawText: item.rawText.clone(), reason: item.reason.clone() })
+    }
+    MixResult { status: move status, title: manifest.mixTitle.clone(), source_url: source.clone(), tracks: move tracks, skipped: move skipped }
+}
+
+priv fn render(result: MixResult, directory: str, mode: cli_command_kit.Mode) -> str {
+    let text = ""
+    let count = result.tracks.len()
+    if mode == .Agent {
+        text.push("status: ${if result.status == "preview" { "dry_run" } else { result.status }}\ntarget_dir: $directory\n")
+        text.push("playlist: ${std.path.join(directory, "playlist.m3u")}\ntotal_tracks: $count\n")
+        for entry in result.tracks {
+            let number = two_digits(entry.index)
+            text.push("index:$number\tartist:${entry.artist}\ttitle:${entry.title}")
+            if !entry.timestamp.is_empty() { text.push("\ttimestamp:${entry.timestamp}") }
+            text.push("\n")
+        }
+    } else {
+        text.push("${result.title}\n")
+        if result.status == "preview" {
+            text.push("Dry run preview\n")
+        } else if result.status == "partial" {
+            text.push("Download finished with failed tracks\n")
+        }
+        text.push("Target directory  $directory\nPlaylist          ${std.path.join(directory, "playlist.m3u")}\nTracks            $count\n\n")
+        for entry in result.tracks {
+            let name = numbered_name(entry.index, entry.artist, entry.title)
+            let stamp = if entry.timestamp.is_empty() { "" } else { "[${entry.timestamp}] " }
+            text.push("  $stamp$name")
+            if result.status != "preview" { text.push(" [${entry.status}]") }
+            if !entry.error.is_empty() { text.push(" ${entry.error}") }
+            text.push("\n")
+        }
+    }
+    for entry in result.skipped {
+        text.push("  Skipped: ${entry.rawText} (${entry.reason})\n")
+    }
+    move text
+}
+
+priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Progress) -> (str, u8)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    let active = cli.chosen(matches, cli.ROOT_CMD)
+    let explicit_video = matches.spec.command_name(active) == "youtube"
+    let query = if explicit_video {
+        cli.texts(matches, active, "video").get_cloned(0) ?? ""
+    } else {
+        std.text.join(cli.texts(matches, cli.ROOT_CMD, "query"), " ").trim().clone()
+    }
+    let url = option(matches, "candidate-url")
+    if query.is_empty() && url.is_empty() { fail RunError { message: "Supply a DJ set search query or tracklist URL" } }
+    let sources = option(matches, "sources")
+    for source in sources.split(",") {
+        if !sources.is_empty() && !(source.trim() is "youtube" | "soundcloud" | "bandcamp") {
+            fail RunError { message: "Sources must be youtube, soundcloud or bandcamp, separated by commas" }
+        }
+    }
+    let cache = cache_directory(flag(matches, "no-cache"))
+    let id = if url.is_empty() { video_id(query) } else { "" }
+    if explicit_video && id.is_empty() { fail RunError { message: "Expected a YouTube URL or 11-character video ID" } }
+    let (candidate, list) = if id.is_empty() {
+        emit(mut progress, ProgressEvent { kind: "phase_start", phase: "search", percent: 0.0 })?
+        let candidates = discover(query, url)?
+        if flag(matches, "list-candidates") {
+            emit(mut progress, ProgressEvent { kind: "complete", phase: "search", percent: 100.0 })?
+            return ("${std.json.encode(CandidateList { status: "success", candidates: move candidates })}\n", 0)
+        }
+        if candidates.is_empty() { fail RunError { message: "No matching DJ sets found for $query" } }
+        let candidate = candidates[0]
+        emit(mut progress, ProgressEvent { kind: "phase_start", phase: "scrape", percent: 2.0 })?
+        (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, read_tracklist(candidate, cache)?)
+    } else {
+        emit(mut progress, ProgressEvent { kind: "phase_start", phase: "youtube_comments", percent: 0.0 })?
+        let (title, list) = read_video(id, cache)?
+        let candidate = Candidate { title: move title, url: query.clone() }
+        if flag(matches, "list-candidates") {
+            emit(mut progress, ProgressEvent { kind: "complete", phase: "youtube_comments", percent: 100.0 })?
+            return ("${std.json.encode(CandidateList { status: "success", candidates: [move candidate] })}\n", 0)
+        }
+        (move candidate, move list)
+    }
+    let directory = output_directory(option(matches, "out-dir"), candidate.title)
+    let preview = flag(matches, "dry-run")
+    let manifest = if preview {
+        let planned = plan_manifest(directory, candidate.title, list, "planned", std.time.format_rfc3339(std.sys.Clock.wall()))
+        emit(mut progress, ProgressEvent { kind: "phase_start", phase: "dry_run", percent: 10.0 })?
+        for entry in planned.tracks {
+            send_track(mut progress, entry, planned.tracks.len(), "dry_run", false, false)?
+        }
+        move planned
+    } else {
+        let settings = DownloadOptions {
+            sources: sources.clone(), skip_verify: flag(matches, "skip-verify"),
+            skip_metadata: flag(matches, "skip-metadata"), verbose: flag(matches, "verbose"),
+        }
+        acquire(directory, candidate.title, list, settings, mut progress)?
+    }
+    let phase = if preview { "dry_run" } else { "complete" }
+    emit(mut progress, ProgressEvent {
+        kind: "complete", phase, percent: 100.0, summary: .Some(summarize_progress(manifest)),
+    })?
+    let result = result_from_manifest(manifest, candidate.url, preview)
+    let status = if result.status == "partial" { 1u8 } else { 0u8 }
+    if flag(matches, "json") {
+        ("${std.json.encode(result)}\n", status)
+    } else {
+        (render(result, directory, mode), status)
+    }
+}
+
+priv fn domain(matches: cli.Matches, mode: cli_command_kit.Mode) -> u8
+    needs {
+        std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    } {
+    let target = option(matches, "progress-target").trim().clone()
+    if target.is_empty() { target = option(matches, "progress-socket").trim().clone() }
+    if target.is_empty() { target = (std.sys.Env.var("FETCH_MIX_PROGRESS_TARGET") ?? "").trim().clone() }
+    let cancel = std.tasks.CancelSource.new()
+    let (reporter, to_stdout, job_id) = try { open_progress(target, cancel)? } catch {
+        RunError { message } => {
+            std.tasks.CancelSource.close(move cancel)
+            return report_error(matches, mode, message)
+        },
+    }
+    let progress = Progress { reporter: move reporter, job_id: move job_id, cancel: move cancel }
+    let result = try {
+        let (output, status) = run(matches, mode, mut progress)?
+        (move output, status, "")
+    } catch {
+        RunError { message } => ("", 1u8, move message),
+        std.sys.IoError { kind, .. } => ("", 1u8, kind.message()),
+        std.Malformed { .. } => ("", 1u8, "Invalid text or URL in the tracklist"),
+        regex.Refused { why, .. } => ("", 1u8, "Could not parse the tracklist: $why"),
+    }
+    if !result.2.is_empty() {
+        let phase = progress.phase.clone()
+        let percent = progress.percent
+        try {
+            emit(mut progress, ProgressEvent { kind: "error", phase, percent, error: result.2.clone() })?
+        } catch { RunError { message } => std.sys.Stdio.eprintln(message) }
+    }
+    let stream_closed = try {
+        cli_event_stream.Reporter.close(move progress.reporter)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Could not close progress stream: ${kind.message()}")
+            false
+        },
+    }
+    std.tasks.CancelSource.close(move progress.cancel)
+    if !result.2.is_empty() { return report_error(matches, mode, result.2) }
+    try {
+        if to_stdout && !flag(matches, "json") && !flag(matches, "list-candidates") {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(result.0)?
+        } else {
+            std.sys.Stdio.write_out_no_sigpipe(result.0)?
+        }
+        if stream_closed { result.1 } else { 1 }
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Could not write result: ${kind.message()}")
+            1
+        },
+    }
+}
+
+priv fn report_error(matches: cli.Matches, mode: cli_command_kit.Mode, message: str) -> u8 needs { std.sys.Stdio } {
+    if flag(matches, "json") || flag(matches, "list-candidates") {
+        try {
+            std.sys.Stdio.write_out_no_sigpipe(error_output(matches, message, mode))?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln(message),
+        }
+    } else {
+        std.sys.Stdio.eprintln(error_output(matches, message, mode).trim_end())
+    }
+    1
+}
+
+@derive(std.Json)
+priv struct ErrorResult { status: str = "error", error: str }
+
+priv fn error_output(matches: cli.Matches, message: str, mode: cli_command_kit.Mode) -> str {
+    if flag(matches, "json") || flag(matches, "list-candidates") {
+        "${std.json.encode(ErrorResult { error: message.clone() })}\n"
+    } else {
+        cli_command_kit.failure(mode, message).text
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, cli_event_stream.DescriptorSys } {
+        entry()
+    }
+}
+
+priv fn entry() -> u8
+    needs {
+        std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+    } {
+    let mode = cli_command_kit.mode_from_env()
+    let options = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }
+    let words = std.os.args()
+    if words.is_empty() { words.push("--help") }
+    let response = try {
+        match move cli_command_kit.parse(app()?, move words, mode, options) {
+            .Print { response } => response,
+            .Domain { matches } => return domain(matches, mode),
+            .InstallSkill { source, cli_name, target } => cli_command_kit.install_response(source, cli_name, target, mode),
+        }
+    } catch {
+        cli_command_kit.SetupError { message } => cli_command_kit.failure(mode, message),
+    }
+    cli_command_kit.write(response) ?? 1
+}

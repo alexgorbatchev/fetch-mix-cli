@@ -1,0 +1,172 @@
+#!/bin/sh
+set -eu
+
+cli=${1:-./fetch_mix_cli}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fetch-mix-blood.XXXXXXXX")
+server=
+cleanup() {
+    if [ -n "$server" ]; then
+        kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf '<h1>Tracklist</h1><p>[00:00] Ada - First</p><p>[05:23] Lin - Second</p>\n' > "$tmp/loopback-set.html"
+python3 - "$tmp" <<'PY' &
+import functools
+import http.server
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+(root / "port").write_text(str(server.server_port))
+server.serve_forever()
+PY
+server=$!
+attempts=0
+while [ ! -s "$tmp/port" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 50 ] || exit 1
+    sleep 0.1
+done
+url=http://127.0.0.1:$(cat "$tmp/port")/loopback-set.html
+
+"$cli" --json --no-cache --dry-run --out-dir "$tmp/preview" "$url" > "$tmp/preview.json"
+[ ! -e "$tmp/preview" ]
+jq -e --arg url "$url" '.status == "preview" and .source_url == $url and
+    [.tracks[] | [.artist, .title, .timestamp, .status]] ==
+    [["Ada", "First", "00:00", "planned"], ["Lin", "Second", "05:23", "planned"]]' "$tmp/preview.json" >/dev/null
+
+mkdir "$tmp/bin"
+cat > "$tmp/bin/fetch-track" <<'FIXTURE'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+    printf '1.20.0\n'
+    exit 0
+fi
+output=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --out-dir) output=$2; shift 2 ;;
+        --) shift; break ;;
+        *) shift ;;
+    esac
+done
+[ "$#" -eq 1 ]
+printf '%s\n' "$1" >> "$FETCH_MIX_FIXTURE_LOG"
+if [ "$1" = 'Lin - Second' ] && [ "${FETCH_MIX_FAIL_SECOND:-0}" = 1 ]; then
+    printf 'synthetic downloader failure\n' >&2
+    exit 1
+fi
+test -n "$output"
+ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:duration=0.05' "$output/$1.wav"
+jq -cn --arg path "$output/$1.wav" '{"type":"complete","result":{"path":$path,"duration_seconds":0.05,"bandwidth_hz":22050,"bandwidth_rating":"fixture"}}'
+FIXTURE
+chmod +x "$tmp/bin/fetch-track"
+export PATH="$tmp/bin:$PATH"
+export FETCH_MIX_FIXTURE_LOG="$tmp/fixture.log"
+export FETCH_MIX_FAIL_SECOND=1
+if "$cli" --json --no-cache --out-dir "$tmp/mix" "$url" > "$tmp/partial.json"; then
+    exit 1
+fi
+jq -e '.status == "partial" and [.tracks[].status] == ["completed", "failed"]' "$tmp/partial.json" >/dev/null
+test -s "$tmp/mix/01 - Ada - First.wav"
+test ! -e "$tmp/mix/02 - Lin - Second.wav"
+export FETCH_MIX_FAIL_SECOND=0
+"$cli" --json --no-cache --out-dir "$tmp/mix" "$url" > "$tmp/complete.json"
+jq -e '.status == "success" and [.tracks[].status] == ["completed", "completed"]' "$tmp/complete.json" >/dev/null
+jq -e '.[ "tracks" ][1].bandwidthHz == 22050' "$tmp/mix/mix_manifest.json" >/dev/null
+printf '%s\n' 'Ada - First' 'Lin - Second' 'Lin - Second' > "$tmp/expected.log"
+cmp "$tmp/expected.log" "$tmp/fixture.log"
+printf '%s\n' '#EXTM3U' '#EXTINF:-1,Ada - First' '01 - Ada - First.wav' '#EXTINF:-1,Lin - Second' '02 - Lin - Second.wav' > "$tmp/expected.m3u"
+cmp "$tmp/expected.m3u" "$tmp/mix/playlist.m3u"
+
+"$cli" --no-cache --dry-run --progress-target fd://3 --out-dir "$tmp/preview" "$url" 3>"$tmp/events.ndjson" >"$tmp/preview-human.txt"
+jq -e -s 'map(.sequence) == [1,2,3,4,5,6] and
+    (map(.job_id) | unique | length == 1)' "$tmp/events.ndjson" >/dev/null
+jq -e -s 'last | .type == "complete" and .percent == 100 and .summary.total_tracks == 2' "$tmp/events.ndjson" >/dev/null
+jq -e -s 'map(select(.type == "track_start") | .track.status) == ["planned", "planned"]' "$tmp/events.ndjson" >/dev/null
+
+cat > "$tmp/bin/yt-dlp" <<'FIXTURE'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+    printf '2026.01.01\n'
+    exit 0
+fi
+case " $* " in
+    *' --skip-download '*) ;;
+    *) exit 1 ;;
+esac
+jq -cn '{title: "Comment Set", comments: [{text: "[00:00] Ada - First\n[05:23] Lin - Second\n[10:42] Jo - Third", like_count: 22}]}'
+FIXTURE
+chmod +x "$tmp/bin/yt-dlp"
+"$cli" youtube --json --no-cache --dry-run --out-dir "$tmp/preview" abc123-De_f >"$tmp/video.json"
+jq -e '.status == "preview" and .title == "Comment Set" and (.tracks | length) == 3' "$tmp/video.json" >/dev/null
+test ! -e "$tmp/preview"
+
+if [ -n "${FETCH_MIX_NATIVE_TRACK:-}" ]; then
+    "$FETCH_MIX_NATIVE_TRACK" --version
+    ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=frequency=14000:sample_rate=48000:duration=1' "$tmp/source.flac"
+    export FETCH_MIX_FIXTURE_SOURCE="$tmp/source.flac"
+    printf '<h1>Tracklist</h1><p>Ada - First</p>\n' > "$tmp/native-set.html"
+    rm "$tmp/bin/fetch-track"
+    ln -s "$FETCH_MIX_NATIVE_TRACK" "$tmp/bin/fetch-track"
+    cat > "$tmp/bin/yt-dlp" <<'NATIVE_FIXTURE'
+#!/bin/sh
+set -eu
+mode=download
+previous=
+pattern=
+for word in "$@"; do
+    case "$word" in
+        --version) printf '2026.10.01\n'; exit 0 ;;
+        --dump-single-json) mode=probe ;;
+        --flat-playlist) mode=search ;;
+    esac
+    if [ "$previous" = -o ]; then pattern=$word; fi
+    previous=$word
+done
+case "$mode" in
+    probe) printf '%s\n' '{"title":"Ada - First","artist":"Ada","duration":420,"ext":"flac"}' ;;
+    search) printf '%s\n' '{"id":"fixture","title":"Ada - First","duration":420,"webpage_url":"https://example.invalid/audio"}' ;;
+    download)
+        test -n "$pattern"
+        file=${pattern%/*}/Ada\ -\ First.flac
+        cp "$FETCH_MIX_FIXTURE_SOURCE" "$file"
+        printf '__FETCH_PATH__"%s"\n' "$file"
+        ;;
+esac
+NATIVE_FIXTURE
+    chmod +x "$tmp/bin/yt-dlp"
+    mkdir "$tmp/native-home" "$tmp/native-data" "$tmp/native-cache"
+    HOME="$tmp/native-home" XDG_DATA_HOME="$tmp/native-data" XDG_CACHE_HOME="$tmp/native-cache" \
+        "$cli" --json --no-cache --skip-verify --skip-metadata --sources youtube --out-dir "$tmp/native" \
+        "http://127.0.0.1:$(cat "$tmp/port")/native-set.html" >"$tmp/native.json"
+    jq -e '.status == "success" and (.tracks | length) == 1 and .tracks[0].status == "completed"' "$tmp/native.json" >/dev/null
+    ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$tmp/native/01 - Ada - First.flac" | grep -qx flac
+fi
+
+old_pwd=$PWD
+case "$cli" in
+    /*) absolute_cli=$cli ;;
+    *) absolute_cli=$old_pwd/$cli ;;
+esac
+cd "$tmp"
+FETCH_MIX_DEV=1 "$absolute_cli" --dry-run --json "$url" >"$tmp/first.json"
+kill "$server"
+wait "$server" 2>/dev/null || true
+server=
+FETCH_MIX_DEV=1 "$absolute_cli" --dry-run --json "$url" >"$tmp/cached.json"
+cmp "$tmp/first.json" "$tmp/cached.json"
+if FETCH_MIX_DEV=1 "$absolute_cli" --no-cache --dry-run --json "$url" >"$tmp/uncached.json"; then
+    exit 1
+fi
+jq -e '.status == "error" and (.error | length) > 0' "$tmp/uncached.json" >/dev/null

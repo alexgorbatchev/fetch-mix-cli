@@ -1,0 +1,177 @@
+namespace fetch_mix_cli
+
+priv const MIXES_DB: str = "https://www.mixesdb.com/"
+priv const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(std.Json)
+priv struct Candidate {
+    title: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct CandidateList { status: str, candidates: Vec<Candidate> }
+
+@derive(std.Json)
+priv struct SearchEntry { title: str }
+
+@derive(std.Json)
+priv struct SearchQuery { search: Vec<SearchEntry> }
+
+@derive(std.Json)
+priv struct SearchResponse { query: SearchQuery }
+
+@derive(std.Json)
+priv struct MirrorTitle { rendered: str }
+
+@derive(std.Json)
+priv struct MirrorPost { link: str, title: MirrorTitle }
+
+priv fn http_url(input: str) -> std.url.Url fails { RunError } {
+    let url = try { std.url.parse(input)? } catch {
+        std.Malformed { .. } => fail RunError { message: "Expected an HTTP or HTTPS tracklist URL" },
+    }
+    if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() {
+        fail RunError { message: "Expected an HTTP or HTTPS tracklist URL without embedded credentials" }
+    }
+    move url
+}
+
+priv fn get_page(input: str) -> str needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed } {
+    let url = http_url(input)?
+    let command = std.sys.command("curl")
+    command.args = [
+        "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
+        "--proto", "=http,https", "--proto-redir", "=http,https", "--globoff",
+        "--max-time", "20", "--compressed", "--", url.href(),
+    ]
+    command.timeout_ns = 21000000000u64
+    let output = std.sys.run_bytes(command, MAX_PAGE_BYTES)?
+    if output.timed_out || output.truncated || !(output.status is .Code { code: 0 }) || output.spawn.is_some() {
+        fail RunError { message: "Could not read the tracklist page within the request limits" }
+    }
+    std.text.from_utf8(output.stdout)?
+}
+
+priv fn html_to_tracklist(input: str) -> str fails { regex.Refused } {
+    // Preserve heading levels and block boundaries. The line parser uses them
+    // to exclude related mixes and comments without losing nested track sections.
+    let text = replace_matches(input, pattern(r"(?is)<(script|style|nav)\b[^>]*>.*?</(?:script|style|nav)\s*>|<!--.*?-->")?, "")
+    for level in 1u64..7u64 {
+        let tag = "h$level"
+        let heading = std.text.repeat("#", level)
+        text = replace_matches(text, pattern("(?i)<${tag}\\b[^>]*>")?, "\n$heading ")
+        text = replace_matches(text, pattern("(?i)</$tag\\s*>")?, "\n")
+    }
+    text = replace_matches(text, pattern(r"(?i)</?(?:li|p|br|ul|ol|div|tr|section|article|pre)\b[^>]*>")?, "\n")
+    text = replace_matches(text, pattern(r"</?[A-Za-z][^>]*>")?, "")
+    html.decode_entities(text)
+}
+
+priv fn blocked_site(host: str) -> bool {
+    host == "1001tracklists.com" || host.ends_with(".1001tracklists.com")
+}
+
+priv fn query_text(input: str) -> str {
+    let url = std.url.parse(if input.contains("://") { input.clone() } else { "https://$input" }) ?? return input.clone()
+    if !blocked_site(url.host) || !url.path.starts_with("/tracklist/") { return input.clone() }
+    let paths = url.path.split("/")
+    let slug = paths.get_cloned(paths.len() - 1) ?? ""
+    if slug.ends_with(".html") { slug = slug[0..slug.len() - 5].clone() }
+    slug.replace("-", " ")
+}
+
+priv fn direct_candidate(input: str) -> Candidate fails { RunError } {
+    let address = http_url(input)?
+    let parts = address.path.split("/")
+    let slug = parts.get_cloned(parts.len() - 1) ?? ""
+    if slug.ends_with(".html") { slug = slug[0..slug.len() - 5].clone() }
+    if slug.ends_with(".htm") { slug = slug[0..slug.len() - 4].clone() }
+    let words = slug.replace("-", " ").replace("_", " ")
+    let title = ""
+    let uppercase = true
+    for char in words.chars() {
+        let upper = if uppercase { std.text.upper_char(char) } else { char }
+        std.text.push_char(mut title, upper)
+        uppercase = !std.text.is_alphanumeric(char)
+    }
+    if title.is_empty() { title = "Direct URL Tracklist" }
+    Candidate { title: move title, url: input.clone() }
+}
+
+priv fn mixes_candidates(base: str, query: str) -> Vec<Candidate>
+    needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let endpoint = std.url.resolve(base, "/w/api.php")?.href()
+    std.url.push_query(mut endpoint, "action", "query")
+    std.url.push_query(mut endpoint, "list", "search")
+    std.url.push_query(mut endpoint, "srsearch", query)
+    std.url.push_query(mut endpoint, "format", "json")
+    let response: SearchResponse = std.json.decode(get_page(endpoint)?)?
+    let hits: Vec<Candidate> = []
+    for item in response.query.search {
+        let page = "/w/"
+        std.url.encode_component(mut page, item.title.replace(" ", "_"))
+        hits.push(Candidate { title: item.title.clone(), url: std.url.resolve(base, page)?.href() })
+    }
+    move hits
+}
+
+priv fn discover(input: str, candidate: str) -> Vec<Candidate>
+    needs { std.sys.Process } fails { RunError } {
+    if !candidate.is_empty() { return [direct_candidate(candidate)?] }
+    if input.starts_with("http://") || input.starts_with("https://") {
+        let page = http_url(input)?
+        if !blocked_site(page.host) { return [direct_candidate(input)?] }
+    }
+    let query = query_text(input)
+    let db: Option<Vec<Candidate>> = try mixes_candidates(MIXES_DB, query)
+    if db is .Some(hits) && !hits.is_empty() { return move hits }
+    let mirrors: Vec<Candidate> = []
+    for base in ["https://www.openingtrack.com/wp-json/wp/v2/posts", "https://tracklist.club/wp-json/wp/v2/posts"] {
+        let endpoint = base.clone()
+        std.url.push_query(mut endpoint, "search", query)
+        std.url.push_query(mut endpoint, "per_page", "5")
+        let raw: Option<str> = try get_page(endpoint)
+        let .Some(page) = move raw else { continue }
+        let decoded: Option<Vec<MirrorPost>> = try std.json.decode(page)
+        let .Some(posts) = move decoded else { continue }
+        for item in posts {
+            mirrors.push(Candidate { title: html.decode_entities(item.title.rendered), url: item.link.clone() })
+        }
+    }
+    move mirrors
+}
+
+priv fn fetch_tracklist_text(candidate: Candidate) -> str
+    needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    let url = http_url(candidate.url)?
+    let content = ""
+    if (url.host == "www.mixesdb.com" || url.host == "mixesdb.com") && url.path.starts_with("/w/") {
+        let raw_url = std.url.resolve(candidate.url, "/w/index.php")?.href()
+        let title = ""
+        std.url.decode_component(url.path[3..url.path.len()], mut title)?
+        std.url.push_query(mut raw_url, "title", title)
+        std.url.push_query(mut raw_url, "action", "raw")
+        let raw: Option<str> = try get_page(raw_url)
+        content = raw ?? ""
+    }
+    if content.trim().is_empty() || std.text.lower(content.trim()).starts_with("<!doctype") {
+        content = html_to_tracklist(get_page(candidate.url)?)?
+    }
+    move content
+}
+
+priv fn read_tracklist(candidate: Candidate, cache: str) -> Tracklist
+    needs { std.sys.Fs, std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    let key = "page:${candidate.url}"
+    let content = cached_text(cache, key)
+    if !content.is_empty() {
+        let list = parse_tracklist(content)?
+        if !list.tracks.is_empty() { return move list }
+    }
+    content = fetch_tracklist_text(candidate)?
+    let list = parse_tracklist(content)?
+    if list.tracks.is_empty() { fail RunError { message: "No tracks found on the tracklist page" } }
+    let _ = store_text(cache, key, content)
+    move list
+}

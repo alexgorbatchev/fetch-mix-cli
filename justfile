@@ -54,3 +54,7 @@ clean:
         find .tmp -xdev -mindepth 1 -maxdepth 1 -type f -mtime +0 -ctime +0 \
             -exec git --literal-pathspecs clean -fX -- {} +
     fi
+
+# Build or check the Blood port on this branch.
+blood *args:
+    just --justfile blood/justfile {{ args }}

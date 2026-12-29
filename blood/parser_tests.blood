@@ -1,0 +1,27 @@
+namespace fetch_mix_cli
+
+test "numbered wiki tracklist keeps timestamps and skips placeholders" {
+    let tracks = parse_tracklist("Ignored - Header\n== Tracklist ==\n# [00:00] Intro - Welcome\n# [00:31] Delta - First [Label]\n* 02. Echo – Another – Remix\n03. ID - ID\n04. Untitled - Untitled\n=== Related mixes\nOther - Ignore")?
+    assert tracks.tracks.len() == 2
+    assert tracks.tracks[0].artist == "Delta"
+    assert tracks.tracks[0].timestamp == "00:31"
+    assert tracks.tracks[1].title == "Another - Remix"
+    assert tracks.skipped.len() == 3
+}
+
+test "heading depth and markdown links retain valid names only" {
+    let tracks = parse_tracklist("## Tracklist\n### Disc One\n1. [Artist](https://example.com) - [Title](https://example.org)\n### Disc Two\n# 02:30 808 Unit - Signal\n## Links\nIgnored - Footer")?
+    assert tracks.tracks.len() == 2
+    assert tracks.tracks[0].rawString == "Artist - Title"
+    assert tracks.tracks[1].artist == "808 Unit"
+    assert tracks.tracks[1].timestamp == "02:30"
+}
+
+test "unsectioned input allows escaped punctuation and strips uncertainty" {
+    let tracks = parse_tracklist("1\\. A - B\\_C\n---\n\\[05:00\\] D \\- E\nArtist - ?\n? - Title\nEcho - Last?")?
+    assert tracks.tracks.len() == 3
+    assert tracks.tracks[0].rawString == "A - B_C"
+    assert tracks.tracks[1].timestamp == "05:00"
+    assert tracks.tracks[1].rawString == "D - E"
+    assert tracks.tracks[2].rawString == "Echo - Last"
+}

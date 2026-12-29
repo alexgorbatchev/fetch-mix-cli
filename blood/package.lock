@@ -1,0 +1,66 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "cli_command_kit"
+      url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git"
+      version: "0.1.0"
+      commit: "2b086ad0a85a9c13f0a288960de8f97736064b8c"
+      hash: "blake3:0cb047444b51e49b046d122eb32b0bfba0864769d54bd069e697b8c80191c04b"
+      caps: [.Env, .Fs, .Process, .Stdio]
+    }
+    LockedDep {
+      name: "cli_deps"
+      url: "https://github.com/alexgorbatchev/cli-deps-blood.git"
+      version: "0.1.0"
+      commit: "08ecc15e701145c74fd4e90895456f64a3077cc6"
+      hash: "blake3:fc8855bafe21e1ab78185896253970252a72c0fef486491923852fc5158f9327"
+      deps: ["tar", "zip"]
+      caps: [.Env, .Fs, .Process]
+    }
+    LockedDep {
+      name: "cli_event_stream"
+      url: "https://github.com/alexgorbatchev/cli-event-stream-blood.git"
+      version: "0.1.0"
+      commit: "d2f9833a48d57000f0dc744f7a89d32babbdb20e"
+      hash: "blake3:d201557985c5130ad15ae0db06da0e3330de975c1974f1d063d428974bbf2b61"
+      caps: [.Env, .Net, .Scheduler, .Stdio]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "html"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "tar"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:0793dff2a856bc2dfbad3e01cb8819d193375964300d2e648b3b76d31800b588"
+      path: "pkg/tar"
+    }
+    LockedDep {
+      name: "zip"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      path: "pkg/zip"
+    }
+  ]
+}

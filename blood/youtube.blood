@@ -1,0 +1,116 @@
+namespace fetch_mix_cli
+
+@derive(std.Json)
+priv struct VideoComment {
+    text: str = ""
+    like_count: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct VideoInfo {
+    title: str = ""
+    comments: Vec<VideoComment> = []
+}
+
+priv fn valid_video_id(input: str) -> bool {
+    if input.len != 11 { return false }
+    for byte in std.bytes.of_str(input) {
+        if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 95 { return false }
+    }
+    true
+}
+
+priv fn video_id(input: str) -> str {
+    if valid_video_id(input) { return input.clone() }
+    let url = std.url.parse(if input.contains("://") { input.clone() } else { "https://$input" }) ?? return ""
+    let parts = url.path.split("/")
+    let id = if url.host == "youtu.be" || url.host == "www.youtu.be" {
+        parts.get_cloned(1) ?? ""
+    } else if url.host == "youtube.com" || url.host.ends_with(".youtube.com") {
+        let query = url.query ?? ""
+        let param = std.url.query_param(query, "v") ?? ""
+        if !param.is_empty() { move param } else {
+            let segment = parts.get_cloned(1) ?? ""
+            if segment is "shorts" | "embed" | "live" | "v" | "e" { parts.get_cloned(2) ?? "" } else { "" }
+        }
+    } else { "" }
+    if valid_video_id(id) { move id } else { "" }
+}
+
+priv fn fetch_comments(id: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed } {
+    let executable = try {
+        let dep = cli_deps.Dependency { name: "yt-dlp", minimum: "2024.08.01" }
+        cli_deps.executable(dep, cli_deps.managed_bin_dir("fetch-mix")?)?
+    } catch {
+        _ => fail RunError { message: "yt-dlp 2024.08.01 or newer is required to read YouTube comments" },
+    }
+    let command = std.sys.command(executable)
+    command.args = [
+        "--ignore-config", "--no-playlist", "--write-comments", "--skip-download", "--dump-json",
+        "--extractor-args", "youtube:max-comments=200,comment_sort=top", "--no-update",
+        "--", "https://www.youtube.com/watch?v=$id",
+    ]
+    std.sys.timeout(mut command, 90_000_000_000)
+    let raw = std.sys.run_bytes(command, MAX_PAGE_BYTES)?
+    if raw.timed_out || raw.truncated || raw.spawn.is_some() || !(raw.status is .Code { code: 0 }) {
+        fail RunError { message: "Could not read YouTube comments within the request limits" }
+    }
+    std.text.from_utf8(raw.stdout)?
+}
+
+priv fn best_comment(info: VideoInfo) -> Tracklist fails { regex.Refused } {
+    let best = Tracklist {}
+    let best_likes = 0i64
+    for comment in info.comments {
+        // Look for a tracklist with multiple positions. A comment quoting one
+        // song or describing the mix is insufficient evidence for a set.
+        if comment.text.split("\n").len() < 3 { continue }
+        let list = parse_tracklist(comment.text)?
+        if list.tracks.len() < 3 { continue }
+        let likes = comment.like_count ?? 0
+        if list.tracks.len() > best.tracks.len() || (list.tracks.len() == best.tracks.len() && likes > best_likes) {
+            best = move list
+            best_likes = likes
+        }
+    }
+    move best
+}
+
+priv fn read_video(id: str, cache: str) -> (str, Tracklist)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    let key = "youtube:$id"
+    let raw = cached_text(cache, key)
+    if raw.is_empty() { raw = fetch_comments(id)? }
+    let info: VideoInfo = try { std.json.decode(raw)? } catch {
+        std.json.Bad { .. } => fail RunError { message: "yt-dlp returned invalid YouTube comment data" },
+    }
+    let title = if info.title.is_empty() { "YouTube $id" } else { info.title.clone() }
+    let tracks = best_comment(info)?
+    if tracks.tracks.is_empty() { fail RunError { message: "No comments contained a recognizable tracklist" } }
+    let _ = store_text(cache, key, raw)
+    (move title, move tracks)
+}
+
+test "recognizes YouTube IDs and accepts only known video paths" {
+    assert video_id("abc123-De_f") == "abc123-De_f"
+    assert video_id("https://youtu.be/abc123-De_f?t=140") == "abc123-De_f"
+    assert video_id("https://m.youtube.com/watch?v=abc123-De_f") == "abc123-De_f"
+    assert video_id("https://www.youtube.com/shorts/abc123-De_f") == "abc123-De_f"
+    assert video_id("https://youtube.com.example.test/watch?v=abc123-De_f") == ""
+}
+
+test "selects the most complete comment with a recognizable tracklist" {
+    let info = VideoInfo {
+        comments: [
+            VideoComment { text: "Great set!\nI listened twice.\nMore please.", like_count: .Some(1000) },
+            VideoComment {
+                text: "[00:00] Ada - First\n[05:23] Lin - Second\n[10:42] Jo - Third", like_count: .Some(1),
+            },
+        ],
+    }
+    let list = best_comment(info)?
+    assert list.tracks.len() == 3
+    assert list.tracks[2].title == "Third"
+}

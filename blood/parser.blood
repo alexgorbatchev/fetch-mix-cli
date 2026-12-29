@@ -1,0 +1,175 @@
+namespace fetch_mix_cli
+
+priv struct Patterns {
+    escape: regex.Matcher
+    header: regex.Matcher
+    end_name: regex.Matcher
+    end: regex.Matcher
+    link: regex.Matcher
+    bracket: regex.Matcher
+    label: regex.Matcher
+    play: regex.Matcher
+    timestamp: regex.Matcher
+    list: regex.Matcher
+    trim: regex.Matcher
+    whitespace: regex.Matcher
+    dash: regex.Matcher
+}
+
+priv fn pattern(value: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(value, regex.CompileOptions { ucp: true })?
+}
+
+priv fn patterns() -> Patterns fails { regex.Refused } {
+    Patterns {
+        escape: pattern(r"\\([[:punct:]])")?,
+        header: pattern(r"(?i)^(?:[=#]+\s*)?tracklist")?,
+        end_name: pattern(r"(?i)^(?:[=#]+\s*)?(?:related mixes|comments|similar sets)")?,
+        end: pattern(r"^(?:---|===|#+\s+[A-Za-z])")?,
+        link: pattern(r"\\?\[([^\]]+)\\?\]\([^)]+\)")?,
+        bracket: pattern(r"\\?[\[{].*?\\?[\]}]")?,
+        label: pattern(r"(?i)^(?:intro\s*:\s*|outro\s*:\s*|track\s*\d+\s*:\s*)")?,
+        play: pattern(r"▶\s*\d{1,2}:\d{2}\s*$")?,
+        timestamp: pattern(r"^(?:\d{1,2}:\d{2}(?::\d{2})?|\[\d{1,2}:\d{2}(?::\d{2})?\])")?,
+        list: pattern(r"^(?:\d+[.\s\-]+\s+|[*\-]\s+|#\s*)+")?,
+        trim: pattern(r#"^[\s_"?*▶•–—\-:]+|[\s_"?*▶•–—\-:]+$"#)?,
+        whitespace: pattern(r"\s+")?,
+        dash: pattern(r"\s+[-‒–—―]\s+")?,
+    }
+}
+
+@derive(Copy)
+priv enum Section {
+    Wiki { depth: u64 }
+    Markdown { depth: u64 }
+    Plain
+}
+
+priv fn heading_depth(line: str, prefix: u8) -> u64 {
+    let depth = 0u64
+    while depth < line.len() && line.byte(depth) == prefix { depth += 1 }
+    depth
+}
+
+priv fn opening(line: str) -> Section {
+    if line.starts_with("=") {
+        .Wiki { depth: heading_depth(line, 61u8) }
+    } else if line.starts_with("#") {
+        .Markdown { depth: heading_depth(line, 35u8) }
+    } else {
+        .Plain
+    }
+}
+
+priv fn ends(section: Section, line: str, rx: Patterns) -> bool {
+    if regex.is_match(rx.end_name, line) { return true }
+    let numbered = line.starts_with("# ") && regex.is_match(rx.dash, line)
+    match section {
+        .Wiki { depth } => {
+            let next = heading_depth(line, 61u8)
+            next >= 2 && next <= depth
+        },
+        .Markdown { depth } => {
+            if line.starts_with("#") {
+                !numbered && heading_depth(line, 35u8) <= depth
+            } else {
+                regex.is_match(rx.end, line)
+            }
+        },
+        .Plain => !numbered && regex.is_match(rx.end, line),
+    }
+}
+
+priv fn replace_matches(input: str, matcher: regex.Matcher, replacement: str) -> str {
+    let result = ""
+    let from = 0u64
+    let spans = regex.find_all(matcher, input)
+    for span in std.buf.view_of(spans) {
+        result.push(input[from..span.lo])
+        result.push(replacement)
+        from = span.hi
+    }
+    result.push(input[from..input.len()])
+    move result
+}
+
+priv fn unwrap_matches(input: str, matcher: regex.Matcher) -> str {
+    let result = ""
+    let from = 0u64
+    for group in matcher.captures_all(input) {
+        if group.get(0) is .Some(span) {
+            result.push(input[from..span.lo])
+            if group.get(1) is .Some(content) {
+                result.push(input[content.lo..content.hi])
+            }
+            from = span.hi
+        }
+    }
+    result.push(input[from..input.len()])
+    move result
+}
+
+priv fn skip_reason(artist: str, title: str) -> str {
+    let name = std.text.lower(artist)
+    let tune = std.text.lower(title)
+    if name == "intro" || name == "outro" { return "$name marker" }
+    if name == "untitled" && tune == "untitled" { return "unidentified track placeholder" }
+
+    for value in [name, tune] {
+        if value == "id" || value == "id-id" || value.contains("id - id") || value.contains("untitled - untitled") {
+            return "unidentified track placeholder"
+        }
+    }
+    if artist.is_empty() || title.is_empty() { return "incomplete track name" }
+    ""
+}
+
+pub fn parse_tracklist(input: str) -> Tracklist fails { regex.Refused } {
+    let rx = patterns()?
+    let lines = input.lines()
+    let sectioned = for line in lines {
+        if regex.is_match(rx.header, line.trim()) { break true }
+    } else { false }
+
+    let result = Tracklist {}
+    let section: Option<Section> = .None
+    for line in lines {
+        let text = unwrap_matches(line.trim(), rx.escape)
+        if regex.is_match(rx.header, text) {
+            section = .Some(opening(text))
+            continue
+        }
+        if sectioned {
+            let .Some(active) = section else { continue }
+            if ends(active, text, rx) {
+                if !result.tracks.is_empty() { break }
+                continue
+            }
+        }
+
+        text = replace_matches(text, rx.list, "")
+        let timestamp = match regex.find(rx.timestamp, text) {
+            .Some(span) => if text.byte(span.lo) == 91u8 { text[span.lo + 1..span.hi - 1].clone() } else { text[span.lo..span.hi].clone() },
+            .None => "",
+        }
+        text = unwrap_matches(text, rx.link)
+        text = replace_matches(text, rx.bracket, "")
+        text = replace_matches(text, rx.label, "")
+        text = replace_matches(text, rx.play, "")
+        text = replace_matches(text, rx.timestamp, "")
+        text = replace_matches(text, rx.list, "")
+        text = replace_matches(text, rx.trim, "")
+        text = replace_matches(text.trim(), rx.whitespace, " ")
+
+        let .Some(separator) = regex.find(rx.dash, text) else { continue }
+        let artist = text[0..separator.lo].trim().clone()
+        let title = replace_matches(text[separator.hi..text.len()], rx.dash, " - ")
+        let reason = skip_reason(artist, title)
+        if reason.is_empty() {
+            result.tracks.push(Track { rawString: "$artist - $title", artist: move artist, title: move title, timestamp: move timestamp })
+        } else {
+            result.skipped.push(SkippedItem { timestamp: move timestamp, rawText: move text, reason: move reason })
+        }
+    }
+    move result
+}

@@ -1,0 +1,121 @@
+namespace fetch_mix_cli
+
+priv const MANIFEST_FILE: str = "mix_manifest.json"
+
+priv struct RunError { message: str }
+
+@derive(std.Json)
+priv struct ManifestEntry {
+    index: u64
+    artist: str
+    title: str
+    rawString: str
+    @std.Json(omit_empty)
+    timestamp: str = ""
+    status: str
+    @std.Json(omit_empty)
+    actualFile: str = ""
+    @std.Json(omit_empty)
+    duration: Option<f64> = .None
+    @std.Json(omit_empty)
+    bandwidthHz: Option<u64> = .None
+    @std.Json(omit_empty)
+    qualityRating: str = ""
+    @std.Json(omit_empty)
+    gainOffsetDb: Option<f64> = .None
+    @std.Json(omit_empty)
+    sourceUrl: str = ""
+    @std.Json(omit_empty)
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    mixTitle: str
+    targetDir: str
+    createdAt: str
+    updatedAt: str
+    tracks: Vec<ManifestEntry>
+    @std.Json(omit_empty)
+    skipped: Vec<SkippedItem> = []
+}
+
+priv fn plan_manifest(directory: str, title: str, list: Tracklist, status: str, now: str) -> Manifest {
+    let entries: Vec<ManifestEntry> = []
+    for i in 0u64..list.tracks.len() {
+        let track = list.tracks[i]
+        entries.push(ManifestEntry {
+            index: i + 1,
+            artist: track.artist.clone(),
+            title: track.title.clone(),
+            timestamp: track.timestamp.clone(),
+            rawString: track.rawString.clone(),
+            status: status.clone(),
+        })
+    }
+    let skipped: Vec<SkippedItem> = []
+    for item in list.skipped {
+        skipped.push(SkippedItem { timestamp: item.timestamp.clone(), rawText: item.rawText.clone(), reason: item.reason.clone() })
+    }
+    Manifest {
+        mixTitle: title.clone(), targetDir: directory.clone(), createdAt: now.clone(), updatedAt: now.clone(),
+        tracks: move entries, skipped: move skipped,
+    }
+}
+
+priv fn safe_filename(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+        && !name.contains(":") && !name.contains("\n") && !name.contains("\r") && !name.contains("\0")
+}
+
+priv fn resume_manifest(raw: str, move expected: Manifest) -> Manifest fails { RunError } {
+    let existing: Manifest = try { std.json.decode(raw)? } catch {
+        std.json.Bad { .. } => fail RunError { message: "Invalid mix manifest. Repair it or choose a new --out-dir." },
+    }
+    let different = "Output directory contains a different tracklist. Choose a new --out-dir to preserve existing downloads."
+    if existing.mixTitle != expected.mixTitle || existing.tracks.len() != expected.tracks.len() {
+        fail RunError { message: different }
+    }
+    for i in 0u64..existing.tracks.len() {
+        let old = existing.tracks[i]
+        let new = expected.tracks[i]
+        if old.index != new.index || old.artist != new.artist || old.title != new.title
+            || old.rawString != new.rawString || old.timestamp != new.timestamp {
+            fail RunError { message: different }
+        }
+        if old.status != "pending" && old.status != "completed" && old.status != "failed" {
+            fail RunError { message: "Mix manifest track ${old.index} has an unknown status" }
+        }
+        if !old.actualFile.is_empty() && !safe_filename(old.actualFile) {
+            fail RunError { message: "Mix manifest track ${old.index} names a file outside the output directory" }
+        }
+    }
+    existing.targetDir = move expected.targetDir
+    existing.skipped = move expected.skipped
+    move existing
+}
+
+priv fn load_manifest(directory: str, title: str, list: Tracklist) -> Manifest
+    needs { std.sys.Clock, std.sys.Fs } fails { RunError, std.sys.IoError, std.Malformed } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let expected = plan_manifest(directory, title, list, "pending", now)
+    let raw = try { std.sys.Fs.read_text(std.path.join(directory, MANIFEST_FILE))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return move expected,
+        error => fail error,
+    }
+    resume_manifest(raw, move expected)?
+}
+
+priv fn write_manifest(mut manifest: Manifest) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    manifest.updatedAt = std.time.format_rfc3339(std.sys.Clock.wall())
+    let content = std.json.encode_pretty(manifest)
+    std.sys.Fs.write_atomic(std.path.join(manifest.targetDir, MANIFEST_FILE), content)?
+}
+
+priv fn completed_artifact(directory: str, entry: ManifestEntry) -> bool needs { std.sys.Fs } {
+    if entry.status != "completed" || !safe_filename(entry.actualFile) { return false }
+    try {
+        let info = std.sys.Fs.lstat(std.path.join(directory, entry.actualFile))?
+        info.kind == .File && info.len > 0
+    } catch { std.sys.IoError { .. } => false }
+}
