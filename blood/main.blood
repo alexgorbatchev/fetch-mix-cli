@@ -28,6 +28,13 @@ priv struct MixResult {
 priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
     let spec = cli.with_version(cli.root("fetch-mix", "Discover DJ set tracklists and build resumable numbered playlists"), "2.2.0")
     let _ = cli.default_sub(mut spec, cli.ROOT_CMD, "")
+    let ai = cli.sub_aliased(mut spec, cli.ROOT_CMD, "ai", ["providers", "models"], "Inspect AI providers")
+    let _ = cli.default_sub(mut spec, ai, "")
+    let _ = cli.sub_aliased(mut spec, ai, "list", ["ls"], "List supported AI providers")
+    let inspect = cli.sub_aliased(mut spec, ai, "inspect", ["show", "get"], "Inspect a provider's configuration")
+    let _ = cli.arg(mut spec, inspect, "provider", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "ID OR NAME" }, help: "Provider ID or display name from ai list",
+    })
     let video = cli.sub_aliased(mut spec, cli.ROOT_CMD, "youtube", ["yt"], "Extract a tracklist from a YouTube video's comments")
     let _ = cli.arg(mut spec, video, "video", .One, cli.Attrs {
         role: .Positional { value_name: "URL OR ID" }, help: "YouTube URL or 11-character video ID",
@@ -47,6 +54,16 @@ priv fn app() -> cli_command_kit.App fails { cli_command_kit.SetupError } {
     ] {
         let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), .Toggle, cli.Attrs { role: .Flag {}, help: help.clone() })
     }
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "interactive", .Toggle, cli.Attrs {
+        role: .Flag { short: "i" }, help: "Choose among matching DJ sets",
+    })
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "llm-provider", .Maybe, cli.Attrs {
+        role: .Option { short: "p", value_name: "ID", default: .Some("auto") },
+        help: "AI provider ID from ai list, or auto detection",
+    })
+    let _ = cli.arg(mut spec, cli.ROOT_CMD, "llm-model", .Maybe, cli.Attrs {
+        role: .Option { short: "m", value_name: "MODEL" }, help: "Override the AI provider's default model",
+    })
     let _ = cli.arg(mut spec, cli.ROOT_CMD, "out-dir", .Maybe, cli.Attrs {
         role: .Option { short: "o", value_name: "PATH" },
         help: "Directory for the mix and playlist",
@@ -144,6 +161,15 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
         std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let active = cli.chosen(matches, cli.ROOT_CMD)
+    if matches.spec.command_name(active) == "ai" {
+        let action = cli.chosen(matches, active)
+        let inspect = matches.spec.command_name(action) == "inspect"
+        let name = if inspect { cli.texts(matches, action, "provider").get_cloned(0) ?? "" } else { "" }
+        if inspect && name.is_empty() && !flag(matches, "json") {
+            return (cli.help(matches.spec, action, .Long), 0)
+        }
+        return (ai_output(inspect, name, flag(matches, "json"), mode)?, 0)
+    }
     let explicit_video = matches.spec.command_name(active) == "youtube"
     let query = if explicit_video {
         cli.texts(matches, active, "video").get_cloned(0) ?? ""
@@ -158,6 +184,17 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
             fail RunError { message: "Sources must be youtube, soundcloud or bandcamp, separated by commas" }
         }
     }
+    let provider = option(matches, "llm-provider")
+    validate_provider(provider)?
+    let config: Option<AiConfig> = if flag(matches, "list-candidates") { .None } else {
+        let model = option(matches, "llm-model")
+        if provider.trim().is_empty() || std.text.lower(provider.trim()) == "auto" {
+            // Ambient configuration must not disable the deterministic parser.
+            try { ai_config(provider, model)? } catch { RunError { .. } => .None }
+        } else {
+            ai_config(provider, model)?
+        }
+    }
     let cache = cache_directory(flag(matches, "no-cache"))
     let id = if url.is_empty() { video_id(query) } else { "" }
     if explicit_video && id.is_empty() { fail RunError { message: "Expected a YouTube URL or 11-character video ID" } }
@@ -169,12 +206,15 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
             return ("${std.json.encode(CandidateList { status: "success", candidates: move candidates })}\n", 0)
         }
         if candidates.is_empty() { fail RunError { message: "No matching DJ sets found for $query" } }
-        let candidate = candidates[0]
+        let index = if mode != .Agent && flag(matches, "interactive") && !flag(matches, "json") && candidates.len() > 1 {
+            choose_candidate(candidates)?
+        } else { 0u64 }
+        let candidate = candidates[index]
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "scrape", percent: 2.0 })?
-        (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, read_tracklist(candidate, cache)?)
+        (Candidate { title: candidate.title.clone(), url: candidate.url.clone() }, read_tracklist(candidate, cache, config)?)
     } else {
         emit(mut progress, ProgressEvent { kind: "phase_start", phase: "youtube_comments", percent: 0.0 })?
-        let (title, list) = read_video(id, cache)?
+        let (title, list) = read_video(id, cache, config)?
         let candidate = Candidate { title: move title, url: query.clone() }
         if flag(matches, "list-candidates") {
             emit(mut progress, ProgressEvent { kind: "complete", phase: "youtube_comments", percent: 100.0 })?

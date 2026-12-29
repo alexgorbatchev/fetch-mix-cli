@@ -99,13 +99,18 @@ priv fn direct_candidate(input: str) -> Candidate fails { RunError } {
     Candidate { title: move title, url: input.clone() }
 }
 
+priv fn append_query(mut url: str, pairs: Vec<(str, str)>) {
+    for i in 0u64..pairs.len() {
+        url.push(if i == 0 { "?" } else { "&" })
+        let (key, value) = pairs[i]
+        std.url.push_query(mut url, key, value)
+    }
+}
+
 priv fn mixes_candidates(base: str, query: str) -> Vec<Candidate>
     needs { std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let endpoint = std.url.resolve(base, "/w/api.php")?.href()
-    std.url.push_query(mut endpoint, "action", "query")
-    std.url.push_query(mut endpoint, "list", "search")
-    std.url.push_query(mut endpoint, "srsearch", query)
-    std.url.push_query(mut endpoint, "format", "json")
+    append_query(mut endpoint, [("action", "query"), ("list", "search"), ("srsearch", query.clone()), ("format", "json")])
     let response: SearchResponse = std.json.decode(get_page(endpoint)?)?
     let hits: Vec<Candidate> = []
     for item in response.query.search {
@@ -129,8 +134,7 @@ priv fn discover(input: str, candidate: str) -> Vec<Candidate>
     let mirrors: Vec<Candidate> = []
     for base in ["https://www.openingtrack.com/wp-json/wp/v2/posts", "https://tracklist.club/wp-json/wp/v2/posts"] {
         let endpoint = base.clone()
-        std.url.push_query(mut endpoint, "search", query)
-        std.url.push_query(mut endpoint, "per_page", "5")
+        append_query(mut endpoint, [("search", query.clone()), ("per_page", "5")])
         let raw: Option<str> = try get_page(endpoint)
         let .Some(page) = move raw else { continue }
         let decoded: Option<Vec<MirrorPost>> = try std.json.decode(page)
@@ -150,8 +154,7 @@ priv fn fetch_tracklist_text(candidate: Candidate) -> str
         let raw_url = std.url.resolve(candidate.url, "/w/index.php")?.href()
         let title = ""
         std.url.decode_component(url.path[3..url.path.len()], mut title)?
-        std.url.push_query(mut raw_url, "title", title)
-        std.url.push_query(mut raw_url, "action", "raw")
+        append_query(mut raw_url, [("title", move title), ("action", "raw")])
         let raw: Option<str> = try get_page(raw_url)
         content = raw ?? ""
     }
@@ -161,16 +164,31 @@ priv fn fetch_tracklist_text(candidate: Candidate) -> str
     move content
 }
 
-priv fn read_tracklist(candidate: Candidate, cache: str) -> Tracklist
-    needs { std.sys.Fs, std.sys.Process } fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+@derive(std.Json)
+priv struct PageSource { setTitle: str, content: str }
+
+priv fn page_tracks(candidate: Candidate, content: str, config: Option<AiConfig>) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, std.sys.IoError, regex.Refused } {
+    if config.is_some() && !content.trim().is_empty() {
+        let source = std.json.encode(PageSource { setTitle: candidate.title.clone(), content: content.clone() })
+        let extracted = ai_extract(config, source, [])?
+        if !extracted.tracks.is_empty() { return move extracted }
+    }
+    parse_tracklist(content)?
+}
+
+priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig>) -> Tracklist
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let key = "page:${candidate.url}"
     let content = cached_text(cache, key)
     if !content.is_empty() {
-        let list = parse_tracklist(content)?
+        let list = page_tracks(candidate, content, config)?
         if !list.tracks.is_empty() { return move list }
     }
     content = fetch_tracklist_text(candidate)?
-    let list = parse_tracklist(content)?
+    let list = page_tracks(candidate, content, config)?
     if list.tracks.is_empty() { fail RunError { message: "No tracks found on the tracklist page" } }
     let _ = store_text(cache, key, content)
     move list

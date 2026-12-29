@@ -1,0 +1,172 @@
+namespace fetch_mix_cli
+
+priv struct Provider {
+    id: str
+    name: str
+    model: str
+    keys: Vec<str>
+    endpoint: str = ""
+}
+
+priv fn providers() -> Vec<Provider> {
+    [
+        Provider { id: "ollama", name: "Ollama (Local)", model: "llama3.2", keys: ["OLLAMA_HOST", "OLLAMA_URL"], endpoint: "http://localhost:11434" },
+        Provider { id: "litellm", name: "LiteLLM (Proxy)", model: "gemini-2.5-flash", keys: ["LITELLM_BASE_URL", "LITELLM_URL", "LITELLM_API_BASE", "LITELLM_API_KEY", "LITELLM_KEY"], endpoint: "http://localhost:4000" },
+        Provider { id: "gemini", name: "Google Gemini", model: "gemini-2.5-flash", keys: ["GEMINI_API_KEY"], endpoint: "https://generativelanguage.googleapis.com/v1beta/openai" },
+        Provider { id: "openai", name: "OpenAI", model: "gpt-4o-mini", keys: ["OPENAI_API_KEY"], endpoint: "https://api.openai.com/v1" },
+        Provider { id: "anthropic", name: "Anthropic Claude", model: "claude-3-5-haiku-latest", keys: ["ANTHROPIC_API_KEY"], endpoint: "https://api.anthropic.com/v1" },
+        Provider { id: "openrouter", name: "OpenRouter", model: "google/gemini-2.5-flash", keys: ["OPENROUTER_API_KEY"], endpoint: "https://openrouter.ai/api/v1" },
+        Provider { id: "deepseek", name: "DeepSeek", model: "deepseek-chat", keys: ["DEEPSEEK_API_KEY"], endpoint: "https://api.deepseek.com/v1" },
+        Provider { id: "groq", name: "Groq", model: "llama-3.3-70b-versatile", keys: ["GROQ_API_KEY"], endpoint: "https://api.groq.com/openai/v1" },
+        Provider { id: "custom", name: "Custom OpenAI-Compat", model: "gpt-4o-mini", keys: ["OPENAI_BASE_URL"] },
+    ]
+}
+
+priv fn first_env(keys: Vec<str>) -> str needs { std.sys.Env } {
+    for name in keys {
+        let value = (std.sys.Env.var(name) ?? "").trim().clone()
+        if !value.is_empty() { return move value }
+    }
+    ""
+}
+
+priv fn provider_model(provider: Provider) -> str needs { std.sys.Env } {
+    let override = match provider.id {
+        "ollama" => first_env(["OLLAMA_MODEL"]),
+        "litellm" => first_env(["LITELLM_MODEL"]),
+        _ => "",
+    }
+    if override.is_empty() { provider.model.clone() } else { move override }
+}
+
+@derive(std.Json)
+priv struct ProviderStatus {
+    ID: str
+    Name: str
+    DefaultModel: str
+    EnvVar: str
+    Status: str
+    Active: bool
+    IsDefault: bool
+}
+
+@derive(std.Json)
+priv struct ProviderList { providers: Vec<ProviderStatus> }
+
+priv fn provider_rows() -> Vec<ProviderStatus> needs { std.sys.Env } {
+    let rows: Vec<ProviderStatus> = []
+    let found = false
+    for provider in providers() {
+        let active = !first_env(provider.keys).is_empty()
+        let first = active && !found
+        found = found || active
+        let status = if first { "WILL BE USED" } else if active { "Detected" }
+            else if provider.id is "ollama" | "litellm" { "Not Detected (default: ${provider.endpoint})" }
+            else { "Not Detected" }
+        rows.push(ProviderStatus {
+            ID: provider.id.clone(), Name: provider.name.clone(), DefaultModel: provider_model(provider),
+            EnvVar: provider.keys[0].clone(), Status: move status, Active: active, IsDefault: first,
+        })
+    }
+    move rows
+}
+
+priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mode) -> str
+    needs { std.sys.Env } fails { RunError } {
+    let rows = provider_rows()
+    if inspect {
+        let target = std.text.lower(name.trim())
+        for row in rows {
+            if row.ID == target || std.text.lower(row.Name) == target {
+                if json { return "${std.json.encode(row)}\n" }
+                return "provider: ${row.ID}\nname: ${row.Name}\ndefault_model: ${row.DefaultModel}\nenv_var: ${row.EnvVar}\nstatus: ${row.Status}\n"
+            }
+        }
+        fail RunError { message: "Choose a provider ID or name from 'fetch-mix ai list'" }
+    }
+    if json { return "${std.json.encode(ProviderList { providers: move rows })}\n" }
+    let text = ""
+    if mode == .Agent {
+        for row in rows {
+            text.push("${row.ID}\t${row.DefaultModel}\t${row.EnvVar}\t${row.Status}\n")
+        }
+        return move text
+    }
+    let cells: Vec<Vec<str>> = [["Provider", "Default model", "Environment", "Status"]]
+    for row in rows {
+        cells.push([row.ID.clone(), row.DefaultModel.clone(), row.EnvVar.clone(), row.Status.clone()])
+    }
+    let widths = std.text.column_widths(cells)
+    for row in cells {
+        std.text.push_row(mut text, row, widths)
+    }
+    move text
+}
+
+priv struct AiConfig {
+    id: str
+    endpoint: str
+    model: str
+    key: str
+}
+
+priv fn validate_provider(requested: str) fails { RunError } {
+    let id = std.text.lower(requested.trim())
+    if id.is_empty() || id == "auto" { return }
+    for provider in providers() {
+        if provider.id == id { return }
+    }
+    fail RunError { message: "Unknown AI provider; see 'fetch-mix ai list'" }
+}
+
+priv fn ai_config(requested: str, override: str) -> Option<AiConfig> needs { std.sys.Env } fails { RunError } {
+    let id = std.text.lower(requested.trim())
+    for provider in providers() {
+        if id.is_empty() || id == "auto" {
+            if first_env(provider.keys).is_empty() { continue }
+        } else if id != provider.id { continue }
+
+        let endpoint = provider.endpoint.clone()
+        let key = ""
+        match provider.id {
+            "ollama" => {
+                let host = first_env(provider.keys)
+                if !host.is_empty() { endpoint = if host.contains("://") { move host } else { "http://$host" } }
+            },
+            "litellm" => {
+                let base = first_env(["LITELLM_BASE_URL", "LITELLM_URL", "LITELLM_API_BASE"])
+                if !base.is_empty() { endpoint = move base }
+                key = first_env(["LITELLM_API_KEY", "LITELLM_KEY"])
+            },
+            "custom" => {
+                endpoint = first_env(provider.keys)
+                key = first_env(["OPENAI_API_KEY"])
+                if endpoint.is_empty() { fail RunError { message: "Custom AI requires OPENAI_BASE_URL" } }
+            },
+            _ => {
+                key = first_env(provider.keys)
+                if key.is_empty() { fail RunError { message: "AI provider requires ${provider.keys[0]}" } }
+            },
+        }
+        let address = http_url(endpoint)?
+        if address.query.is_some() || address.fragment.is_some() {
+            fail RunError { message: "AI endpoint cannot contain a query or fragment" }
+        }
+        for byte in std.bytes.of_str(key) {
+            if byte < 33 || byte > 126 { fail RunError { message: "Invalid characters in AI API key" } }
+        }
+        while endpoint.ends_with("/") { endpoint = endpoint[0..endpoint.len() - 1].clone() }
+        if provider.id == "ollama" {
+            if endpoint.ends_with("/v1") { endpoint = endpoint[0..endpoint.len() - 3].clone() }
+            endpoint.push("/api/chat")
+        } else if provider.id == "anthropic" {
+            endpoint.push("/messages")
+        } else {
+            if provider.id == "litellm" && !endpoint.ends_with("/v1") { endpoint.push("/v1") }
+            endpoint.push("/chat/completions")
+        }
+        let model = if override.trim().is_empty() { provider_model(provider) } else { override.trim().clone() }
+        return .Some(AiConfig { id: provider.id.clone(), endpoint: move endpoint, model: move model, key: move key })
+    }
+    .None
+}

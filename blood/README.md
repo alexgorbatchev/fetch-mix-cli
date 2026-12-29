@@ -11,7 +11,7 @@ blood/bin/fetch-mix --out-dir "My DJ Set" https://example.com/your-tracklist
 blood/bin/fetch-mix youtube --dry-run <VIDEO-ID>
 ```
 
-Web discovery uses curl and starts with MixesDB. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. YouTube mode reads comments with yt-dlp and parses the most complete recognizable tracklist. It does not download the video. Use `--no-cache` to bypass the local page and comment cache.
+Web discovery uses curl and starts with MixesDB. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. Use `--interactive` (`-i`) to choose a numbered result. Empty, invalid, or closed input selects the first result. Agent and JSON modes always select the first result. YouTube mode reads comments with yt-dlp and can parse a recognizable tracklist locally. It does not download the video. Use `--no-cache` to bypass the local page and comment cache.
 
 Downloads require fetch-track 1.4.0 or newer. Each track is staged before it is published under a numbered filename. A manifest records the outcome of each track. Rerunning the same set resumes the incomplete tracks, and a changed tracklist needs a different output directory. Existing numbered files are never overwritten. The playlist uses relative filenames.
 
@@ -19,7 +19,25 @@ Use `AGENT=1` for compact output. The progress stream supports standard streams,
 
 During a download, SIGINT or SIGTERM stops the downloader's process group, removes the current track's staging directory, and exits 130. A later run resumes from the saved manifest. The CLI caps downloader output and gives a stalled progress destination one second per event to resume reading.
 
-The branch supports local tracklist parsing. The Rust CLI's optional AI provider commands, automatic dependency installation, and self-update are pending.
+## Optional AI extraction
+
+Run `fetch-mix ai list` or `fetch-mix ai inspect <provider>` to see which
+providers and models are configured. Both commands accept `--json` and show
+configuration status without connecting to providers or printing API keys.
+Set `--llm-provider <id>` (`-p`) to choose a provider explicitly or
+`--llm-model <model>` (`-m`) to override its default model.
+
+Provider priority, environment variable names, and defaults are in the
+[setup reference](../skills/fetch-mix/references/setup.md#ai-providers).
+A configured provider receives the selected page's text or multiline YouTube
+comments as source data and may incur charges. The local parser takes over if
+the request fails or returns no usable tracks. The cache stores raw pages and
+comments, so later runs can still contact the provider. AI requests use curl
+with a two-minute request limit. Ollama uses its native chat API and Anthropic
+uses tool output. Other providers use OpenAI-compatible chat completions.
+Model support for structured output varies.
+
+Automatic dependency installation and self-update are pending.
 
 The smoke test uses a loopback web server and a fixture downloader that generates short tones with FFmpeg. Python 3, jq, and FFmpeg are required for the smoke test.
 

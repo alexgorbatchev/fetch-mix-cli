@@ -77,9 +77,33 @@ priv fn best_comment(info: VideoInfo) -> Tracklist fails { regex.Refused } {
     move best
 }
 
-priv fn read_video(id: str, cache: str) -> (str, Tracklist)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+@derive(std.Json)
+priv struct AiComment { id: str, text: str, like_count: i64 }
+
+priv fn comment_tracks(info: VideoInfo, config: Option<AiConfig>) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, std.sys.IoError, regex.Refused } {
+    if config.is_some() {
+        let candidates: Vec<AiComment> = []
+        let ids: Vec<str> = []
+        for comment in info.comments {
+            if comment.text.trim().split("\n").len() < 3 { continue }
+            // Use request-local IDs and omit unrelated comment metadata.
+            let id = "${candidates.len() + 1}"
+            ids.push(id.clone())
+            candidates.push(AiComment { id: move id, text: comment.text.clone(), like_count: comment.like_count ?? 0 })
+        }
+        if !ids.is_empty() {
+            let list = ai_extract(config, std.json.encode(candidates), ids)?
+            if !list.tracks.is_empty() { return move list }
+        }
+    }
+    best_comment(info)?
+}
+
+priv fn read_video(id: str, cache: str, config: Option<AiConfig>) -> (str, Tracklist)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let key = "youtube:$id"
     let raw = cached_text(cache, key)
     if raw.is_empty() { raw = fetch_comments(id)? }
@@ -87,7 +111,7 @@ priv fn read_video(id: str, cache: str) -> (str, Tracklist)
         std.json.Bad { .. } => fail RunError { message: "yt-dlp returned invalid YouTube comment data" },
     }
     let title = if info.title.is_empty() { "YouTube $id" } else { info.title.clone() }
-    let tracks = best_comment(info)?
+    let tracks = comment_tracks(info, config)?
     if tracks.tracks.is_empty() { fail RunError { message: "No comments contained a recognizable tracklist" } }
     let _ = store_text(cache, key, raw)
     (move title, move tracks)

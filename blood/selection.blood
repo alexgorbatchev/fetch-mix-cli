@@ -1,0 +1,43 @@
+namespace fetch_mix_cli
+
+priv fn selection_index(input: str, count: u64) -> u64 {
+    let choice: Option<u64> = try std.text.parse_u64(input.trim())
+    let index = choice ?? 1
+    if index >= 1 && index <= count { index - 1 } else { 0 }
+}
+
+priv fn choose_candidate(candidates: Vec<Candidate>) -> u64
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Signals }
+    fails { Cancelled, std.sys.IoError, regex.Refused } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let display = pattern(r"[\p{Cc}\p{Cf}]")?
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Matching sets:\n")?
+    for i in 0u64..candidates.len() {
+        let title = replace_matches(candidates[i].title, display, " ")
+        std.sys.Stdio.write_err_bytes_no_sigpipe("  [${i + 1}] $title\n")?
+    }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Choose option (1-${candidates.len()}) [1]: ")?
+    let input = std.bytes.Bytes.new()
+    while input.len() < 64 {
+        check_signal(signals)?
+        let done = try { std.sys.read_fd_within(0, "stdin", mut input, 50_000_000, false)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false,
+            error => fail error,
+        }
+        if done || std.bytes.find_byte(input.view_of(), 0, input.len(), 10u8) < input.len() { break }
+    }
+    let line = (std.bytes.Bytes.into_str_lossy(move input).split("\n")).get_cloned(0) ?? ""
+    let index = selection_index(line, candidates.len())
+    let title = replace_matches(candidates[index].title, display, " ")
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Selected: $title\n")?
+    index
+}
+
+test "candidate selection is one-based and defaults on invalid input" {
+    assert selection_index(" 2\r", 2) == 1
+    assert selection_index("3", 2) == 0
+    assert selection_index("0", 2) == 0
+    assert selection_index("", 2) == 0
+    assert selection_index("18446744073709551616", 2) == 0
+}

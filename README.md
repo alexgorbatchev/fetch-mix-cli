@@ -1,5 +1,7 @@
 Discover a DJ set's tracklist and turn it into a numbered, resumable audio playlist.
 
+See the [Blood port README](blood/README.md) for its build, supported workflows, and cache behavior.
+
 # What It Does
 
 - **Discover sets:** Search MixesDB and mirror sites, or read a tracklist URL directly. 1001Tracklists addresses become searches.
