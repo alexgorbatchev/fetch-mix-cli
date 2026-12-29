@@ -1,0 +1,111 @@
+namespace fetch_mix_cli
+
+@derive(Copy)
+priv struct Cancelled {}
+
+priv fn check_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Cancelled, std.sys.IoError } {
+    if std.sys.Signals.try_recv(signals)?.is_some() { fail Cancelled {} }
+}
+
+priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try { std.sys.Signals.close(move signals)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Could not close signal watcher: ${kind.message()}"),
+    }
+}
+
+@derive(std.Json)
+priv struct ChildProgress {
+    @std.Json(rename: "type")
+    kind: str = ""
+    phase: str = ""
+    message: str = ""
+    error: str = ""
+    percent: Option<f64> = .None
+    candidate: Option<std.json.Value> = .None
+    result: Option<std.json.Value> = .None
+}
+
+priv fn forward_child(line: [u8], track: ProgressTrack, mut progress: Progress)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.tasks.Tasks }
+    fails { RunError } {
+    let event: ChildProgress = try { std.json.decode(std.text.from_utf8_lossy(line).trim())? } catch {
+        std.json.Bad { .. } => return,
+    }
+    if event.kind.is_empty() { return }
+    let share = std.f64.clamp(event.percent ?? 0.0, 0.0, 100.0) / 100.0
+    let position = (track.index - 1).to_f64() + share
+    let percent = 10.0 + 89.0 * position / track.total_tracks.to_f64()
+    emit(mut progress, ProgressEvent {
+        kind: move event.kind, phase: move event.phase, message: move event.message, error: move event.error,
+        percent, step: .Some(track.index), total_steps: .Some(track.total_tracks), track: .Some(track.clone()),
+        candidate: move event.candidate, result: move event.result,
+    })?
+}
+
+priv fn forward_available(stdout: std.bytes.Bytes, eof: bool, mut offset: u64, track: ProgressTrack, mut progress: Progress)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.tasks.Tasks }
+    fails { RunError } {
+    if progress.job_id.is_empty() { return }
+    let bytes = stdout.view_of()
+    while offset < bytes.len {
+        let end = std.bytes.find_byte(bytes, offset, bytes.len, 10u8)
+        if end == bytes.len && !eof { break }
+        forward_child(bytes[offset..end], track, mut progress)?
+        offset = if end < bytes.len { end + 1 } else { end }
+    }
+}
+
+priv fn run_downloader(command: std.sys.Command, signals: std.sys.SignalWatcher, track: ProgressTrack, mut progress: Progress)
+    -> (str, str, std.sys.Exit)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
+    fails { Cancelled, RunError, std.sys.IoError } {
+    check_signal(signals)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let offset = 0u64
+    let exit_time = 0u64
+    let start = std.sys.Clock.now()
+    let poll = 25_000_000u64
+    loop {
+        check_signal(signals)?
+        let now = std.sys.Clock.now()
+        if now - start >= 900_000_000_000u64 { fail RunError { message: "fetch-track timed out after 15 minutes" } }
+        if !stdout_eof {
+            stdout_eof = try { child.read_stdout_within(mut stdout, poll)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if !stderr_eof {
+            stderr_eof = try { child.read_stderr_within(mut stderr, if stdout_eof { poll } else { 0 })? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if stdout.len() + stderr.len() > 8 * 1024 * 1024 { fail RunError { message: "fetch-track output exceeded 8 MiB" } }
+        try { forward_available(stdout, stdout_eof, mut offset, track, mut progress)? } catch {
+            error => {
+                check_signal(signals)?
+                fail error
+            },
+        }
+        let status = if stdout_eof && stderr_eof { child.wait_within(poll)? } else { child.try_wait()? }
+        if status is .Some(exit) {
+            if stdout_eof && stderr_eof {
+                check_signal(signals)?
+                return (std.bytes.Bytes.into_str_lossy(move stdout), std.bytes.Bytes.into_str_lossy(move stderr), exit)
+            }
+            if exit_time == 0 { exit_time = now }
+            if now - exit_time >= 200_000_000 {
+                fail RunError { message: "A fetch-track subprocess held its output streams open after exit" }
+            }
+        }
+    }
+}

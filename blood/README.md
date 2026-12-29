@@ -15,9 +15,11 @@ Web discovery uses curl and starts with MixesDB. Provide an exact page with `--c
 
 Downloads require fetch-track 1.4.0 or newer. Each track is staged before it is published under a numbered filename. A manifest records the outcome of each track. Rerunning the same set resumes the incomplete tracks, and a changed tracklist needs a different output directory. Existing numbered files are never overwritten. The playlist uses relative filenames.
 
-Use `AGENT=1` for compact output. The progress stream supports standard streams, Unix sockets, TCP, and inherited descriptors. Pair `--json` with a separate progress destination such as `--progress-target stderr` if a caller needs exactly one JSON document on stdout.
+Use `AGENT=1` for compact output. The progress stream supports standard streams, Unix sockets, TCP, and inherited descriptors. Downloader events are forwarded as they arrive with the corresponding track and the mix's overall progress. Pair `--json` with a separate progress destination such as `--progress-target stderr` if a caller needs exactly one JSON document on stdout.
 
-The branch currently supports local tracklist parsing. The Rust CLI's optional AI provider commands, automatic dependency installation, self-update, and live forwarding of child downloader events remain outside the branch's current validation. Child subprocesses have time limits. Ctrl-C and child process cleanup have not been verified.
+During a download, SIGINT or SIGTERM stops the downloader's process group, removes the current track's staging directory, and exits 130. A later run resumes from the saved manifest. The CLI caps downloader output and gives a stalled progress destination one second per event to resume reading.
+
+The branch supports local tracklist parsing. The Rust CLI's optional AI provider commands, automatic dependency installation, and self-update are pending.
 
 The smoke test uses a loopback web server and a fixture downloader that generates short tones with FFmpeg. Python 3, jq, and FFmpeg are required for the smoke test.
 

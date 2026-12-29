@@ -140,8 +140,9 @@ priv fn render(result: MixResult, directory: str, mode: cli_command_kit.Mode) ->
 }
 
 priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Progress) -> (str, u8)
-    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { RunError, std.sys.IoError, std.Malformed, regex.Refused } {
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let active = cli.chosen(matches, cli.ROOT_CMD)
     let explicit_video = matches.spec.command_name(active) == "youtube"
     let query = if explicit_video {
@@ -195,7 +196,9 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
             sources: sources.clone(), skip_verify: flag(matches, "skip-verify"),
             skip_metadata: flag(matches, "skip-metadata"), verbose: flag(matches, "verbose"),
         }
-        acquire(directory, candidate.title, list, settings, mut progress)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        acquire(directory, candidate.title, list, settings, signals, mut progress)?
     }
     let phase = if preview { "dry_run" } else { "complete" }
     emit(mut progress, ProgressEvent {
@@ -213,7 +216,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
 priv fn domain(matches: cli.Matches, mode: cli_command_kit.Mode) -> u8
     needs {
         std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     } {
     let target = option(matches, "progress-target").trim().clone()
     if target.is_empty() { target = option(matches, "progress-socket").trim().clone() }
@@ -230,6 +233,7 @@ priv fn domain(matches: cli.Matches, mode: cli_command_kit.Mode) -> u8
         let (output, status) = run(matches, mode, mut progress)?
         (move output, status, "")
     } catch {
+        Cancelled {} => ("", 130u8, "Cancelled"),
         RunError { message } => ("", 1u8, move message),
         std.sys.IoError { kind, .. } => ("", 1u8, kind.message()),
         std.Malformed { .. } => ("", 1u8, "Invalid text or URL in the tracklist"),
@@ -252,7 +256,10 @@ priv fn domain(matches: cli.Matches, mode: cli_command_kit.Mode) -> u8
         },
     }
     std.tasks.CancelSource.close(move progress.cancel)
-    if !result.2.is_empty() { return report_error(matches, mode, result.2) }
+    if !result.2.is_empty() {
+        let _ = report_error(matches, mode, result.2)
+        return result.1
+    }
     try {
         if to_stdout && !flag(matches, "json") && !flag(matches, "list-candidates") {
             std.sys.Stdio.write_err_bytes_no_sigpipe(result.0)?
@@ -302,7 +309,7 @@ pub fn main() -> u8 {
 priv fn entry() -> u8
     needs {
         std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     } {
     let mode = cli_command_kit.mode_from_env()
     let options = cli_command_kit.HelpOptions { width: cli_command_kit.terminal_width() }

@@ -46,6 +46,10 @@ priv struct ProgressEvent {
     @std.Json(omit_empty)
     track: Option<ProgressTrack> = .None
     @std.Json(omit_empty)
+    candidate: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    result: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
     summary: Option<ProgressSummary> = .None
 }
 
@@ -84,9 +88,10 @@ priv fn emit(mut progress: Progress, move event: ProgressEvent)
     event.timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
     if event.percent < progress.percent { event.percent = progress.percent }
     try {
-        progress.reporter.emit(event, progress.cancel)?
+        with_timeout(std.time.seconds(1)) { progress.reporter.emit(event, progress.cancel)? }
     } catch {
         std.sys.IoError { kind, .. } => fail RunError { message: "Could not write progress event: ${kind.message()}" },
+        std.tasks.Timeout {} => fail RunError { message: "Progress destination stopped reading" },
         _ => fail RunError { message: "Could not write progress event" },
     }
     progress.sequence = event.sequence
@@ -94,20 +99,23 @@ priv fn emit(mut progress: Progress, move event: ProgressEvent)
     progress.phase = move event.phase
 }
 
+priv fn progress_track(entry: ManifestEntry, count: u64, skipped: bool) -> ProgressTrack {
+    ProgressTrack {
+        index: entry.index, total_tracks: count, artist: entry.artist.clone(), title: entry.title.clone(),
+        status: if skipped { "skipped" } else { entry.status.clone() },
+        timestamp: entry.timestamp.clone(), actual_file: entry.actualFile.clone(), error: entry.error.clone(),
+    }
+}
+
 priv fn send_track(mut progress: Progress, entry: ManifestEntry, count: u64, phase: str, done: bool, skipped: bool)
     needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.tasks.Tasks }
     fails { RunError } {
-    let status = if skipped { "skipped" } else { entry.status.clone() }
     let position = if done || phase == "dry_run" { entry.index } else { entry.index - 1 }
     let percent = 10.0 + 89.0 * position.to_f64() / count.to_f64()
     let kind = if done { "track_complete" } else { "track_start" }
-    let track = ProgressTrack {
-        index: entry.index, total_tracks: count, artist: entry.artist.clone(), title: entry.title.clone(),
-        status: move status, timestamp: entry.timestamp.clone(), actual_file: entry.actualFile.clone(), error: entry.error.clone(),
-    }
     emit(mut progress, ProgressEvent {
         kind: move kind, phase: phase.clone(), percent, step: .Some(entry.index), total_steps: .Some(count),
-        track: .Some(move track), error: entry.error.clone(),
+        track: .Some(progress_track(entry, count, skipped)), error: entry.error.clone(),
     })?
 }
 

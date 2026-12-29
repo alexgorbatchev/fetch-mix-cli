@@ -9,7 +9,7 @@ cleanup() {
         kill "$server" 2>/dev/null || true
         wait "$server" 2>/dev/null || true
     fi
-    rm -rf "$tmp"
+    rm -r -- "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -61,6 +61,21 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$#" -eq 1 ]
 printf '%s\n' "$1" >> "$FETCH_MIX_FIXTURE_LOG"
+if [ "${FETCH_MIX_CANCEL_READY:-}" ] && [ "$1" = 'Lin - Second' ]; then
+    exec python3 -c '
+import os
+import json
+from pathlib import Path
+import subprocess
+import time
+
+with subprocess.Popen(["sleep", "4"]) as grandchild:
+    message = "fixture transfer" + "x" * int(os.environ.get("FETCH_MIX_CANCEL_FILL", "0"))
+    print(json.dumps(dict(type="progress", phase="download", percent=25, message=message)), flush=True)
+    Path(os.environ["FETCH_MIX_CANCEL_READY"]).write_text(f"{os.getpid()} {grandchild.pid}")
+    time.sleep(4)
+'
+fi
 if [ "$1" = 'Lin - Second' ] && [ "${FETCH_MIX_FAIL_SECOND:-0}" = 1 ]; then
     printf 'synthetic downloader failure\n' >&2
     exit 1
@@ -93,6 +108,70 @@ jq -e -s 'map(.sequence) == [1,2,3,4,5,6] and
     (map(.job_id) | unique | length == 1)' "$tmp/events.ndjson" >/dev/null
 jq -e -s 'last | .type == "complete" and .percent == 100 and .summary.total_tracks == 2' "$tmp/events.ndjson" >/dev/null
 jq -e -s 'map(select(.type == "track_start") | .track.status) == ["planned", "planned"]' "$tmp/events.ndjson" >/dev/null
+
+python3 - "$cli" "$tmp" "$url" <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+cli, temporary, url = sys.argv[1:]
+root = Path(temporary)
+for signum in (signal.SIGINT, signal.SIGTERM):
+    output = root / signum.name
+    ready = root / f"{signum.name}.ready"
+    events = root / f"{signum.name}.ndjson"
+    env = dict(os.environ, FETCH_MIX_CANCEL_READY=str(ready))
+    with events.open("w") as stream, subprocess.Popen(
+        [cli, "--json", "--no-cache", "--progress-target", "stderr", "--out-dir", output, url],
+        env=env, stdout=subprocess.PIPE, stderr=stream, text=True,
+    ) as process:
+        deadline = time.monotonic() + 3
+        while not ready.exists() or "fixture transfer" not in events.read_text():
+            assert process.poll() is None and time.monotonic() < deadline, events.read_text()
+            time.sleep(0.02)
+        process.send_signal(signum)
+        stdout, _ = process.communicate(timeout=2)
+        assert process.returncode == 130, (process.returncode, stdout, events.read_text())
+    result = json.loads(stdout)
+    assert result == {"status": "error", "error": "Cancelled"}, result
+    with (output / "mix_manifest.json").open() as manifest:
+        assert [track["status"] for track in json.load(manifest)["tracks"]] == ["completed", "pending"]
+    assert (output / "01 - Ada - First.wav").is_file() and not list(output.glob(".fetch-mix-track*"))
+    records = [json.loads(line) for line in events.read_text().splitlines()]
+    forwarded, = (record for record in records if record.get("message") == "fixture transfer")
+    assert forwarded["track"]["index"] == 2 and forwarded["percent"] == 65.625, forwarded
+    assert records[-1]["type"] == "error" and "track" not in records[-1], records[-1]
+    for pid in ready.read_text().split():
+        status = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+        assert not status or status.startswith("Z"), (pid, status)
+
+ready = root / "backpressure.ready"
+output = root / "backpressure"
+env = dict(os.environ, FETCH_MIX_CANCEL_READY=str(ready), FETCH_MIX_CANCEL_FILL=str(1024 * 1024))
+reader, writer = os.pipe()
+try:
+    with subprocess.Popen(
+        [cli, "--json", "--no-cache", "--progress-target", f"fd://{writer}", "--out-dir", output, url],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(writer,),
+    ) as process:
+        deadline = time.monotonic() + 3
+        while not ready.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        # Keep the progress pipe full while shutting down the active downloader.
+        time.sleep(0.1)
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=3)
+        assert process.returncode == 130, (process.returncode, stdout, stderr)
+        assert json.loads(stdout)["error"] == "Cancelled"
+finally:
+    os.close(reader)
+    os.close(writer)
+PY
 
 cat > "$tmp/bin/yt-dlp" <<'FIXTURE'
 #!/bin/sh
