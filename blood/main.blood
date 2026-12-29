@@ -259,9 +259,9 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
             sources: sources.clone(), skip_verify: flag(matches, "skip-verify"),
             skip_metadata: flag(matches, "skip-metadata"), verbose: flag(matches, "verbose"),
         }
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer close_signals(move signals)
-        acquire(directory, candidate.title, list, settings, provisioning, signals, mut progress)?
+        with_cancellation() { cancel =>
+            acquire(directory, candidate.title, list, settings, provisioning, cancel, mut progress)?
+        }?
     }
     let phase = if preview { "dry_run" } else { "complete" }
     emit(mut progress, ProgressEvent {
@@ -277,7 +277,7 @@ priv fn run(matches: cli.Matches, mode: cli_command_kit.Mode, mut progress: Prog
 }
 
 priv fn maintenance(matches: cli.Matches, active: cli.CmdId, mode: cli_command_kit.Mode) -> (str, u8)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     if matches.spec.command_name(active) == "dependencies" {
         let command = cli.chosen(matches, active)
         let action = matches.spec.command_name(command).clone()

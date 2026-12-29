@@ -148,10 +148,10 @@ priv fn parse_download(output: str) -> (Artifact, str) {
     (move artifact, move error)
 }
 
-priv fn download_one(executable: str, env: Option<Vec<str>>, directory: str, settings: DownloadOptions, signals: std.sys.SignalWatcher,
+priv fn download_one(executable: str, env: Option<Vec<str>>, directory: str, settings: DownloadOptions, cancel: std.tasks.CancelSource,
     count: u64, mut entry: ManifestEntry, mut progress: Progress)
     needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
-        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+        std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError } {
     let temp = std.r#test.TempDir.new_in(directory, "fetch-mix-track")?
     defer std.r#test.TempDir.close_quiet(move temp)
@@ -165,7 +165,7 @@ priv fn download_one(executable: str, env: Option<Vec<str>>, directory: str, set
     if settings.verbose { command.args.push("--verbose") }
     command.args.push("--")
     command.args.push(if entry.rawString.is_empty() { "${entry.artist} - ${entry.title}" } else { entry.rawString.clone() })
-    let (stdout, stderr, status) = run_downloader(command, signals, progress_track(entry, count, false), mut progress)?
+    let (stdout, stderr, status) = run_downloader(command, cancel, progress_track(entry, count, false), mut progress)?
     let diagnostics = stderr.trim()
     if settings.verbose && !diagnostics.is_empty() { std.sys.Stdio.eprintln(diagnostics) }
     let (artifact, error) = parse_download(stdout)
@@ -215,9 +215,9 @@ priv fn write_playlist(manifest: Manifest) needs { std.sys.Fs } fails { std.sys.
 }
 
 priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: DownloadOptions,
-    policy: Provisioning, signals: std.sys.SignalWatcher, mut progress: Progress) -> Manifest
+    policy: Provisioning, cancel: std.tasks.CancelSource, mut progress: Progress) -> Manifest
     needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
-        std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+        std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(directory)?
     let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(directory, ".fetch-mix.lock"))?
@@ -228,7 +228,7 @@ priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: Downloa
     let env: Option<Vec<str>> = .None
     for entry in manifest.tracks {
         if !completed_artifact(directory, entry) {
-            let tools = preflight(required_tools(), policy, signals)?
+            let tools = preflight(required_tools(), policy, cancel)?
             executable = (tools[0].path ?? "").clone()
             env = managed_child_environment(tools)?
             break
@@ -240,7 +240,7 @@ priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: Downloa
         kind: "phase_start", phase: "download", percent: 10.0, step: .Some(1), total_steps: .Some(count),
     })?
     for i in 0u64..count {
-        check_signal(signals)?
+        check_cancel(cancel)?
         if completed_artifact(directory, manifest.tracks[i]) {
             send_track(mut progress, manifest.tracks[i], count, "download", true, true)?
             continue
@@ -250,7 +250,7 @@ priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: Downloa
         manifest.tracks[i].error = ""
         send_track(mut progress, manifest.tracks[i], count, "download", false, false)?
         let failure = try {
-            download_one(executable, env, directory, settings, signals, count, mut manifest.tracks[i], mut progress)?
+            download_one(executable, env, directory, settings, cancel, count, mut manifest.tracks[i], mut progress)?
             ""
         } catch {
             RunError { message } => move message,

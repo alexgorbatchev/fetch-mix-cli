@@ -256,6 +256,172 @@ exec /bin/sleep 6
                     pass
 
 
+def stalled_command():
+    # Run in the command's process group and publish both PIDs only when ready.
+    return f"""#!{sys.executable}
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+root = Path(os.environ["FIXTURE_ROOT"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(12)"])
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+try:
+    ready = root / "operation.tmp"
+    ready.write_text(f"{{os.getpid()}} {{child.pid}}")
+    ready.rename(root / "operation.pid")
+    time.sleep(12)
+finally:
+    if child.poll() is None:
+        child.terminate()
+        child.wait(timeout=2)
+"""
+
+
+def interrupt_dependency(cli, env, signum, *args, package=False):
+    root = Path(env["FIXTURE_ROOT"])
+    ready = root / "operation.pid"
+    children = []
+    with subprocess.Popen(
+        [cli, "--json", *args], env=env, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists():
+                assert process.poll() is None and time.monotonic() < deadline, args
+                time.sleep(0.01)
+            children = [int(pid) for pid in ready.read_text().split()]
+            if not package:
+                leader, descendant = children
+                group = os.getpgid(leader)
+                isolated = group == leader == os.getpgid(descendant)
+            process.send_signal(signum)
+            if package:
+                # The admitted transaction must stay alive until it finishes.
+                time.sleep(0.2)
+                assert process.poll() is None, args
+                (root / "finish-package").touch()
+            try:
+                stdout, stderr = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"{args}: CLI still waiting after parent-only {signum.name}") from None
+            assert process.returncode == 130, (args, stdout, stderr)
+            result = json.loads(stdout)
+            assert result["status"] == "error" and result["error"] == "Cancelled", result
+            assert not result.get("changed") and not result.get("dependencies"), result
+            if not package:
+                assert isolated, (args, group, children)
+            for pid in children:
+                status = subprocess.run(
+                    ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2,
+                ).stdout.strip()
+                assert not status or status.startswith("Z"), (pid, status)
+            children.clear()
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            for pid in children:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def verify_dependency_cancellation(cli, root, endpoint, tone):
+    env = prepare(root, endpoint, tone)
+    executable(root / "bin/fetch-track", stalled_command())
+    managed = root / "data/fetch-mix/bin"
+    managed.mkdir(parents=True)
+    unexpected = """#!/bin/sh
+echo "$0" >> "$FIXTURE_ROOT/unexpected"
+exit 1
+"""
+    executable(managed / "fetch-track", unexpected)
+    executable(root / "bin/yt-dlp", unexpected)
+    interrupt_dependency(cli, env, signal.SIGINT, "deps", "verify")
+    assert not (root / "unexpected").exists(), "tried the managed fallback or next probe"
+    (root / "operation.pid").unlink()
+    interrupt_dependency(
+        cli, env, signal.SIGTERM, "--no-cache", "--auto-install", "--out-dir", str(root / "mix"), endpoint + "/mix",
+    )
+    assert not (root / "unexpected").exists() and not (root / "package.log").exists()
+    assert not (root / "mix/mix_manifest.json").exists()
+    (root / "operation.pid").unlink()
+    executable(root / "bin/yt-dlp", stalled_command())
+    interrupt_dependency(cli, env, signal.SIGINT, "youtube", "--dry-run", "--no-cache", "abc123-De_f")
+
+
+def verify_release_cancellation(cli, root, endpoint, tone):
+    env = prepare(root, endpoint, tone)
+    releases = root / "data/fetch-mix/bin/.fetch-track-releases"
+    active = releases / "install-existing"
+    active.mkdir(parents=True)
+    executable(active / "fetch-track", DOWNLOADER.replace("VERSION", "1.29.0"))
+    (releases / "active").write_text(active.name)
+    curl = root / "bin/curl"
+    curl.rename(root / "bin/fixture-curl")
+    executable(root / "bin/stall-release", stalled_command())
+    executable(curl, """#!/bin/sh
+for arg do
+    case "$arg" in
+        */latest|*/checksums.txt|*/download/*)
+            echo "$arg" >> "$FIXTURE_ROOT/requests"
+            case "$arg" in
+                *"$FETCH_TRACK_RUST_RELEASE_BASE_URL"/*"$STALL_RELEASE") exec stall-release ;;
+            esac
+            ;;
+    esac
+done
+exec fixture-curl "$@"
+""")
+    for suffix, signum, count in (("/latest", signal.SIGINT, 1), (".tar.gz", signal.SIGTERM, 3)):
+        interrupt_dependency(
+            cli, dict(env, STALL_RELEASE=suffix), signum, "deps", "update", "fetch-track", "ffmpeg",
+        )
+        assert len((root / "requests").read_text().splitlines()) == count
+        assert (releases / "active").read_text() == active.name
+        assert set(releases.iterdir()) == {active, releases / "active"}
+        assert not (root / "package.log").exists() and not (root / "blocked.log").exists()
+        (root / "operation.pid").unlink()
+        (root / "requests").unlink()
+
+
+def verify_package_cancellation(cli, root, endpoint, tone):
+    env = prepare(root, endpoint, tone)
+    manager = root / "bin" / ("brew" if SYSTEM == "darwin" else "apt-get")
+    manager.rename(root / "bin/fixture-package")
+    executable(manager, f"""#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(os.environ["FIXTURE_ROOT"])
+ready = root / "operation.tmp"
+ready.write_text(str(os.getpid()))
+ready.rename(root / "operation.pid")
+deadline = time.monotonic() + 5
+while not (root / "finish-package").exists():
+    if time.monotonic() >= deadline:
+        sys.exit(2)
+    time.sleep(0.01)
+os.execvp("fixture-package", ["fixture-package", *sys.argv[1:]])
+""")
+    executable(root / "ffmpeg-install", """#!/bin/sh
+echo probe >> "$FIXTURE_ROOT/unexpected"
+echo 'ffmpeg version 7.0'
+""")
+    interrupt_dependency(cli, env, signal.SIGTERM, "deps", "install", "ffmpeg", "fetch-track", package=True)
+    assert (root / "bin/ffmpeg").is_file(), "admitted package transaction did not finish"
+    assert len((root / "package.log").read_text().splitlines()) == 1
+    assert not (root / "unexpected").exists(), "package install was followed by another probe"
+    assert not (root / "data").exists() and not (root / "blocked.log").exists()
+
+
 def verify_updates(cli, root, endpoint, tone, server):
     env = prepare(root, endpoint, tone)
     ready_tools(root, "1.0.0")
@@ -308,6 +474,9 @@ def main():
                 verify_default(cli, root / "default", endpoint, tone)
                 verify_consent(cli, root / "consent", endpoint, tone)
                 verify_comments_cancellation(cli, root / "comments", endpoint, tone)
+                verify_dependency_cancellation(cli, root / "probe-cancel", endpoint, tone)
+                verify_release_cancellation(cli, root / "release-cancel", endpoint, tone)
+                verify_package_cancellation(cli, root / "package-cancel", endpoint, tone)
                 verify_updates(cli, root / "updates", endpoint, tone, server)
             finally:
                 server.shutdown()

@@ -38,11 +38,15 @@ priv fn video_id(input: str) -> str {
 }
 
 priv fn fetch_comments(id: str, policy: Provisioning) -> str
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer close_signals(move signals)
-    let tools = preflight([required_tools()[1].clone()], policy, signals)?
+    with_cancellation() { cancel => fetch_comments_cancellable(id, policy, cancel)? }?
+}
+
+priv fn fetch_comments_cancellable(id: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> str
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
+    let tools = preflight([required_tools()[1].clone()], policy, cancel)?
     let executable = tools[0].path ?? ""
     let command = std.sys.command(executable)
     command.args = [
@@ -54,9 +58,10 @@ priv fn fetch_comments(id: str, policy: Provisioning) -> str
     options.stdin = .Null
     options.stderr = .Null
     options.own_group = true
+    check_cancel(cancel)?
     let child = std.sys.spawn_io(command, options)?
     defer std.sys.IoChild.abort(move child)
-    let raw = collect_stdout(mut child, signals, 90_000_000_000,
+    let raw = collect_stdout(mut child, { => check_cancel(cancel)? }, 90_000_000_000,
         "YouTube comments exceeded the request limits", "Could not read YouTube comments")?
     std.bytes.Bytes.into_str(move raw)?
 }
@@ -124,7 +129,7 @@ priv fn cached_video_tracks(cache: str, name: str, id: str) -> Option<CachedVide
 }
 
 priv fn read_video_info(id: str, cache: str, policy: Provisioning) -> VideoInfo
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     let name = raw_cache_name("youtube:$id")
     let cached: Option<VideoInfo> = try std.json.decode(cached_text(cache, name))
@@ -140,7 +145,7 @@ priv fn read_video_info(id: str, cache: str, policy: Provisioning) -> VideoInfo
 }
 
 priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provisioning) -> (str, Tracklist)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let name = "yt_tracks_$id.json"
     if cached_video_tracks(cache, name, id) is .Some(cached) {

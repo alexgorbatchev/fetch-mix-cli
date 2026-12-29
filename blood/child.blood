@@ -3,8 +3,49 @@ namespace fetch_mix_cli
 @derive(Copy)
 priv struct Cancelled {}
 
+priv fn check_cancel(cancel: std.tasks.CancelSource) fails { Cancelled } {
+    if cancel.is_cancelled() { fail Cancelled {} }
+}
+
 priv fn check_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Cancelled, std.sys.IoError } {
     if std.sys.Signals.try_recv(signals)?.is_some() { fail Cancelled {} }
+}
+
+@inline
+priv fn with_cancellation<R>(body: (std.tasks.CancelSource) -> R from { body } fails E) -> R
+    needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { E, std.sys.IoError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let ready = std.sync.Channel.new<Result<(), std.sys.IoError>>(1)
+    defer std.sync.Channel.release(move ready)
+    scope {
+        let watch = fork { watch_cancellation(ready, cancel) }
+        defer std.tasks.Task.cancel(move watch)
+        let started = try { ready.recv()? } catch {
+            _ => fail std.sys.IoError { kind: .Invalid, path: "signal watcher" },
+        }
+        started?
+        body(cancel)?
+    }
+}
+
+// Keep the signal watcher independent of a blocking dependency subprocess.
+priv fn watch_cancellation(ready: std.sync.Channel<Result<(), std.sys.IoError>>, cancel: std.tasks.CancelSource)
+    needs { std.sys.Signals, std.sys.Stdio } {
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch {
+        error => { let _ = ready.send(.Err(error)); return },
+    }
+    defer close_signals(move signals)
+    let _ = ready.send(.Ok(()))
+    while !std.tasks.scope_cancelled() {
+        let received = try { std.sys.Signals.wait(signals, .Some(25_000_000))?.is_some() } catch {
+            std.sys.IoError { .. } => {
+                if !std.tasks.scope_cancelled() { cancel.cancel() }
+                return
+            },
+        }
+        if received && !std.tasks.scope_cancelled() { cancel.cancel() }
+    }
 }
 
 priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
@@ -13,15 +54,15 @@ priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signa
     }
 }
 
-priv fn collect_stdout(mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, timeout: u64,
+priv fn collect_stdout(mut child: std.sys.IoChild, check: () -> () from { check } fails E, timeout: u64,
     limit_error: str, exit_error: str) -> std.bytes.Bytes
-    needs { std.sys.Clock, std.sys.Signals }
-    fails { Cancelled, RunError, std.sys.IoError } {
+    needs { std.sys.Clock }
+    fails { E, RunError, std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
     let eof = false
     loop {
-        check_signal(signals)?
+        check()?
         if std.sys.Clock.now() - start >= timeout || bytes.len() > MAX_PAGE_BYTES {
             fail RunError { message: limit_error.clone() }
         }
@@ -33,7 +74,7 @@ priv fn collect_stdout(mut child: std.sys.IoChild, signals: std.sys.SignalWatche
             continue
         }
         if child.wait_within(50_000_000)? is .Some(status) {
-            check_signal(signals)?
+            check()?
             if status is .Code { code: 0 } { return move bytes }
             fail RunError { message: exit_error.clone() }
         }
@@ -82,11 +123,11 @@ priv fn forward_available(stdout: std.bytes.Bytes, eof: bool, mut offset: u64, t
     }
 }
 
-priv fn run_downloader(command: std.sys.Command, signals: std.sys.SignalWatcher, track: ProgressTrack, mut progress: Progress)
+priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource, track: ProgressTrack, mut progress: Progress)
     -> (str, str, std.sys.Exit)
-    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError } {
-    check_signal(signals)?
+    check_cancel(cancel)?
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
     options.own_group = true
@@ -101,7 +142,7 @@ priv fn run_downloader(command: std.sys.Command, signals: std.sys.SignalWatcher,
     let start = std.sys.Clock.now()
     let poll = 25_000_000u64
     loop {
-        check_signal(signals)?
+        check_cancel(cancel)?
         let now = std.sys.Clock.now()
         if now - start >= 900_000_000_000u64 { fail RunError { message: "fetch-track timed out after 15 minutes" } }
         if !stdout_eof {
@@ -119,14 +160,14 @@ priv fn run_downloader(command: std.sys.Command, signals: std.sys.SignalWatcher,
         if stdout.len() + stderr.len() > 8 * 1024 * 1024 { fail RunError { message: "fetch-track output exceeded 8 MiB" } }
         try { forward_available(stdout, stdout_eof, mut offset, track, mut progress)? } catch {
             error => {
-                check_signal(signals)?
+                check_cancel(cancel)?
                 fail error
             },
         }
         let status = if stdout_eof && stderr_eof { child.wait_within(poll)? } else { child.try_wait()? }
         if status is .Some(exit) {
             if stdout_eof && stderr_eof {
-                check_signal(signals)?
+                check_cancel(cancel)?
                 return (std.bytes.Bytes.into_str_lossy(move stdout), std.bytes.Bytes.into_str_lossy(move stderr), exit)
             }
             if exit_time == 0 { exit_time = now }

@@ -14,11 +14,14 @@ priv fn managed_directory() -> str needs { std.sys.Env } fails { RunError } {
     }
 }
 
-priv fn probe_tool(dep: cli_deps.Dependency, directory: str) -> cli_deps.Report
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
-    try { cli_deps.verify(dep, directory)? } catch {
+priv fn probe_tool(dep: cli_deps.Dependency, directory: str, cancel: std.tasks.CancelSource) -> cli_deps.Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Cancelled, RunError } {
+    let report = try { cli_deps.verify(dep, directory, .Some(cancel))? } catch {
+        cli_deps.Error.Cancelled => fail Cancelled {},
         err => fail RunError { message: "${dep.name}: $err" },
     }
+    check_cancel(cancel)?
+    move report
 }
 
 priv fn fetch_track_channel() -> cli_deps.Channel needs { std.sys.Env } fails { RunError } {
@@ -34,73 +37,74 @@ priv fn fetch_track_channel() -> cli_deps.Channel needs { std.sys.Env } fails { 
     cli_deps.Channel { base: move base, owner: move owner, repository: move repo }
 }
 
-priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, signals: std.sys.SignalWatcher)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals }
-    fails { Cancelled, RunError, std.sys.IoError } {
-    check_signal(signals)?
+priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, cancel: std.tasks.CancelSource)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { Cancelled, RunError } {
+    check_cancel(cancel)?
     let problem = try {
         let configured = dep.clone()
         configured.installer = match dep.name {
             "fetch-track" => {
                 let channel = fetch_track_channel()?
-                let tag = cli_deps.latest_tag(channel)?
+                let tag = cli_deps.latest_tag(channel, .Some(cancel))?
                 .Release(cli_deps.standard_release(channel, tag, "fetch-track", dep.name,
                     cli_deps.host_platform()?, .Manifest("checksums.txt"))?)
             },
             "yt-dlp" => {
                 let channel = cli_deps.Channel { owner: "yt-dlp", repository: "yt-dlp" }
-                let tag = cli_deps.latest_tag(channel)?
+                let tag = cli_deps.latest_tag(channel, .Some(cancel))?
                 .Release(cli_deps.yt_dlp_release(channel, tag, cli_deps.host_platform()?))
             },
             _ => .Package { name: "ffmpeg" },
         }
-        check_signal(signals)?
+        check_cancel(cancel)?
         if update {
-            let _ = cli_deps.update(configured, directory, .AllowInstall)?
+            let _ = cli_deps.update(configured, directory, .AllowInstall, .Some(cancel))?
         } else {
-            let _ = cli_deps.install(configured, directory, .AllowInstall)?
+            let _ = cli_deps.install(configured, directory, .AllowInstall, .Some(cancel))?
         }
         ""
     } catch {
+        cli_deps.Error.Cancelled => fail Cancelled {},
         Cancelled {} => fail Cancelled {},
         RunError { message } => move message,
         std.sys.IoError { kind, .. } => kind.message(),
         err => "$err",
     }
-    check_signal(signals)?
+    check_cancel(cancel)?
     if !problem.is_empty() { fail RunError { message: "${dep.name}: $problem" } }
 }
 
 @derive(Copy)
 priv struct Provisioning { may_install: bool, auto_install: bool, prompt: bool }
 
-priv fn installation_consent(missing: str, policy: Provisioning, signals: std.sys.SignalWatcher) -> bool
-    needs { std.os.Libc, std.sys.Signals, std.sys.Stdio } fails { Cancelled, std.sys.IoError } {
+priv fn installation_consent(missing: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> bool
+    needs { std.os.Libc, std.sys.Stdio } fails { Cancelled, std.sys.IoError } {
     if policy.auto_install { return true }
     if !policy.prompt { return false }
     std.sys.Stdio.write_err_bytes_no_sigpipe("Missing or outdated dependencies: $missing\nInstall these dependencies? [y/N] ")?
-    let line = read_prompt_line(signals)?
-    check_signal(signals)?
+    let line = read_prompt_line() { check_cancel(cancel)? }?
+    check_cancel(cancel)?
     let answer = std.text.ascii_lower_str(line.trim())
     answer == "y" || answer == "yes"
 }
 
-priv fn preflight(tools: Vec<cli_deps.Dependency>, policy: Provisioning, signals: std.sys.SignalWatcher) -> Vec<cli_deps.Report>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+priv fn preflight(tools: Vec<cli_deps.Dependency>, policy: Provisioning, cancel: std.tasks.CancelSource) -> Vec<cli_deps.Report>
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError } {
     let directory = managed_directory()?
     let reports: Vec<cli_deps.Report> = []
     let missing: Vec<str> = []
     for dep in tools {
-        check_signal(signals)?
-        let report = probe_tool(dep, directory)?
+        check_cancel(cancel)?
+        let report = probe_tool(dep, directory, cancel)?
         if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
         reports.push(move report)
     }
-    check_signal(signals)?
+    check_cancel(cancel)?
     if missing.is_empty() { return move reports }
     let names = std.text.join(missing, ", ")
-    if !installation_consent(names, policy, signals)? {
+    if !installation_consent(names, policy, cancel)? {
         let hint = if policy.may_install { " or use --auto-install" } else { "" }
         fail RunError { message: "Unsatisfied dependencies: $names. Run fetch-mix dependencies install$hint." }
     }
@@ -110,8 +114,8 @@ priv fn preflight(tools: Vec<cli_deps.Dependency>, policy: Provisioning, signals
         if reports[i].satisfied() { continue }
         let dep = tools[i]
         try {
-            change_tool(dep, directory, false, signals)?
-            reports[i] = probe_tool(dep, directory)?
+            change_tool(dep, directory, false, cancel)?
+            reports[i] = probe_tool(dep, directory, cancel)?
             if !reports[i].satisfied() { fail RunError { message: "${dep.name} remains unsatisfied" } }
             std.sys.Stdio.write_err_bytes_no_sigpipe("installed: ${dep.name}\n")?
         } catch {
@@ -161,12 +165,10 @@ priv fn dependency_record(report: cli_deps.Report) -> DependencyRecord {
     }
 }
 
-priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut result: DependencyOutcome)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { Cancelled, RunError, std.sys.IoError } {
+priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, cancel: std.tasks.CancelSource, mut result: DependencyOutcome)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { Cancelled, RunError } {
     let directory = managed_directory()?
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer close_signals(move signals)
     let tools = required_tools()
     let update = action == "update"
     if action != "verify" {
@@ -176,7 +178,7 @@ priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut resu
         }
         let seen: Vec<str> = []
         for name in requested {
-            check_signal(signals)?
+            check_cancel(cancel)?
             if seen.contains(name) { continue }
             seen.push(name.clone())
             let selected: Option<cli_deps.Dependency> = .None
@@ -187,9 +189,9 @@ priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut resu
                 append_problem(mut result.error, "Unknown dependency: $name")
                 continue
             }
-            if !update && names.is_empty() && probe_tool(dep, directory)?.satisfied() { continue }
+            if !update && names.is_empty() && probe_tool(dep, directory, cancel)?.satisfied() { continue }
             try {
-                change_tool(dep, directory, update, signals)?
+                change_tool(dep, directory, update, cancel)?
                 result.changed.push(name.clone())
             } catch {
                 RunError { message } => append_problem(mut result.error, message),
@@ -200,8 +202,8 @@ priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut resu
     if action == "verify" || machine {
         let missing: Vec<str> = []
         for dep in tools {
-            check_signal(signals)?
-            let report = probe_tool(dep, directory)?
+            check_cancel(cancel)?
+            let report = probe_tool(dep, directory, cancel)?
             if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
             result.dependencies.push(dependency_record(report))
         }
@@ -209,14 +211,14 @@ priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, mut resu
             append_problem(mut result.error, "Unsatisfied dependencies: ${std.text.join(missing, ", ")}")
         }
     }
-    check_signal(signals)?
+    check_cancel(cancel)?
 }
 
 priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cli_command_kit.Mode) -> (str, u8)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let result = DependencyOutcome {}
     let cancelled = try {
-        dependency_outcome(action, names, machine, mut result)?
+        with_cancellation() { cancel => dependency_outcome(action, names, machine, cancel, mut result)? }?
         false
     } catch {
         Cancelled {} => { append_problem(mut result.error, "Cancelled"); true },

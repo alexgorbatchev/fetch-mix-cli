@@ -18,18 +18,18 @@ priv fn choose_candidate(candidates: Vec<Candidate>) -> u64
         std.sys.Stdio.write_err_bytes_no_sigpipe("  [${i + 1}] $title\n")?
     }
     std.sys.Stdio.write_err_bytes_no_sigpipe("Choose option (1-${candidates.len()}) [1]: ")?
-    let line = read_prompt_line(signals)?
+    let line = read_prompt_line() { check_signal(signals)? }?
     let index = selection_index(line, candidates.len())
     let title = replace_matches(candidates[index].title, display, " ")
     std.sys.Stdio.write_err_bytes_no_sigpipe("Selected: $title\n")?
     index
 }
 
-priv fn read_prompt_line(signals: std.sys.SignalWatcher) -> str
-    needs { std.os.Libc, std.sys.Signals } fails { Cancelled, std.sys.IoError } {
+priv fn read_prompt_line(check: () -> () from { check } fails E) -> str
+    needs { std.os.Libc } fails { E, std.sys.IoError } {
     let input = std.bytes.Bytes.new()
     while input.len() < 64 {
-        check_signal(signals)?
+        check()?
         let done = try { std.sys.read_fd_within(0, "stdin", mut input, 50_000_000, false)? == 0 } catch {
             std.sys.IoError { kind: .TimedOut, .. } => false,
             error => fail error,
