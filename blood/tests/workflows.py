@@ -90,6 +90,25 @@ class Fixtures(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", f"/redirect/{remaining - 1}" if remaining else "/page")
             self.end_headers()
+        elif self.path == "/missing-page":
+            self.send_response(404)
+            self.end_headers()
+        elif self.path == "/offline-page":
+            self.send_response(503, 'Offline for "maintenance"')
+            self.end_headers()
+        elif self.path == "/redirect-to-error":
+            self.send_response(302)
+            self.send_header("Location", "/offline-page")
+            self.end_headers()
+        elif self.path == "/redirect-with-credentials":
+            self.send_response(302)
+            self.send_header("Location", self.server.base.replace("://", f"://fixture:{FIXTURE_KEY}@") + "/missing-page")
+            self.end_headers()
+        elif self.path == "/early-hints":
+            self.send_response_only(103)
+            self.send_header("Link", '</fixture>; rel="preload"')
+            self.end_headers()
+            self.send("<h1>Tracklist</h1><p>Ada - First</p><p>Lin - Closer</p>")
         elif self.path == "/oversized":
             try:
                 self.send("<h1>Tracklist</h1><p>Ada - First</p>" + " " * (8 * 1024 * 1024))
@@ -141,6 +160,7 @@ def fixture_environment():
                 wrapper.write_text("""#!/bin/sh
 printf '%s\\n' "$$" >> "$HOME/curl-pids"
 for arg do
+    shift
     case "$arg" in
         --config)
             if [ -n "$FIXTURE_STALL_CONFIG" ]; then
@@ -148,17 +168,18 @@ for arg do
             fi
             ;;
         https://www.mixesdb.com/w/*)
-            exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/w/${arg#*/w/}"
+            arg="$FIXTURE_BASE/w/${arg#*/w/}"
             ;;
         "$FIXTURE_BASE"/*) ;;
         https://www.openingtrack.com/*mirror*fixture*)
-            exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/mirror/stalled"
+            arg="$FIXTURE_BASE/mirror/stalled"
             ;;
         https://tracklist.club/*mirror*fixture*|https://www.openingtrack.com/*fallback*fixture*)
-            exec "$FIXTURE_CURL" --disable --fail --silent -- "$FIXTURE_BASE/mirror/working"
+            arg="$FIXTURE_BASE/mirror/working"
             ;;
         http://*|https://*) exit 77 ;;
     esac
+    set -- "$@" "$arg"
 done
 exec "$FIXTURE_CURL" "$@"
 """)
@@ -326,6 +347,18 @@ def verify(cli):
         assert json.loads(raw_fallback.stdout)["tracks"][0]["title"].startswith("Raw Fallback")
         page_args = ["--json", "--dry-run", "--no-cache"]
         assert json.loads(run(*page_args, base + "/redirect/4").stdout)["status"] == "preview"
+        assert json.loads(run(*page_args, base + "/early-hints").stdout)["status"] == "preview"
+        for path, description, effective_path in (
+            ("/missing-page", "client error (404 Not Found)", "/missing-page"),
+            ("/offline-page", r'server error (503 Offline for \"maintenance\")', "/offline-page"),
+            ("/redirect-to-error", r'server error (503 Offline for \"maintenance\")', "/offline-page"),
+        ):
+            failure = run(*page_args, base + path, status=1)
+            message = f"HTTP status {description} for url ({base}{effective_path})"
+            assert json.loads(failure.stdout) == {"status": "error", "error": message}, failure.stdout
+        redacted = base + "/redirect-with-credentials"
+        failure = run(*page_args, redacted, status=1)
+        assert json.loads(failure.stdout)["error"] == f"HTTP status client error (404 Not Found) for url ({redacted})"
         for path in ("/redirect/5", "/oversized"):
             failure = run(*page_args, base + path, status=1)
             assert json.loads(failure.stdout)["error"] == "Could not read the tracklist page within the request limits"

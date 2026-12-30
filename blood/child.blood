@@ -58,12 +58,20 @@ priv fn collect_stdout(mut child: std.sys.IoChild, check: () -> () from { check 
     limit_error: str, exit_error: str) -> std.bytes.Bytes
     needs { std.sys.Clock }
     fails { E, RunError, std.sys.IoError } {
+    let (bytes, status) = collect_child_stdout(mut child, check, timeout, MAX_PAGE_BYTES, limit_error)?
+    if status is .Code { code: 0 } { return move bytes }
+    fail RunError { message: exit_error.clone() }
+}
+
+priv fn collect_child_stdout(mut child: std.sys.IoChild, check: () -> () from { check } fails E,
+    timeout: u64, max_bytes: u64, limit_error: str) -> (std.bytes.Bytes, std.sys.Exit)
+    needs { std.sys.Clock } fails { E, RunError, std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
     let eof = false
     loop {
         check()?
-        if std.sys.Clock.now() - start >= timeout || bytes.len() > MAX_PAGE_BYTES {
+        if std.sys.Clock.now() - start >= timeout || bytes.len() > max_bytes {
             fail RunError { message: limit_error.clone() }
         }
         if !eof {
@@ -75,8 +83,7 @@ priv fn collect_stdout(mut child: std.sys.IoChild, check: () -> () from { check 
         }
         if child.wait_within(50_000_000)? is .Some(status) {
             check()?
-            if status is .Code { code: 0 } { return move bytes }
-            fail RunError { message: exit_error.clone() }
+            return (move bytes, status)
         }
     }
 }

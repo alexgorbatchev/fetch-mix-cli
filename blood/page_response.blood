@@ -1,0 +1,154 @@
+namespace fetch_mix_cli
+
+priv const MAX_HTTP_METADATA_BYTES: u64 = 2 * 1024 * 1024
+
+// curl includes informational and redirect headers before the final body. Only
+// its final write-out line supplies the redirect count and effective URL.
+priv fn page_response(raw: [u8], exit: std.sys.Exit, requested: str, error: str) -> str
+    fails { RunError, std.Malformed } {
+    if !(exit is .Code { code: 0 } | .Code { code: 22 }) {
+        fail RunError { message: error.clone() }
+    }
+    let trailer = raw.len
+    while trailer > 0 && raw[trailer - 1] != 10u8 { trailer -= 1 }
+    if trailer == 0 { fail RunError { message: error.clone() } }
+    let fields = std.text.from_utf8_slice(raw[trailer..raw.len])?
+    let redirect_end = std.text.find(fields, " ") ?? fail RunError { message: error.clone() }
+    let redirects = std.num.parse_u64(fields[0..redirect_end]) ?? fail RunError { message: error.clone() }
+    let status_start = redirect_end + 1
+    let url_start = status_start + 4
+    if url_start >= fields.len() || fields[url_start - 1..url_start] != " " || redirects > 5 {
+        fail RunError { message: error.clone() }
+    }
+    let status = std.num.parse_u64(fields[status_start..url_start - 1]) ?? fail RunError { message: error.clone() }
+    let end = trailer - 1
+    let (body_start, reason) = page_headers(raw[0..end], redirects, status, error)?
+    if body_start + raw.len - end > MAX_HTTP_METADATA_BYTES {
+        fail RunError { message: error.clone() }
+    }
+    if status >= 400 && status < 600 {
+        let url = try { http_url(fields[url_start..fields.len()])?.href() } catch {
+            RunError { .. } => requested.clone(),
+        }
+        let category = if status < 500 { "client" } else { "server" }
+        fail RunError { message: "HTTP status $category error ($status $reason) for url ($url)" }
+    }
+    if !(exit is .Code { code: 0 }) || end - body_start > MAX_PAGE_BYTES {
+        fail RunError { message: error.clone() }
+    }
+    std.text.from_utf8_slice(raw[body_start..end])?
+}
+
+priv fn page_headers(raw: [u8], redirects: u64, status: u64, error: str) -> (u64, str)
+    fails { RunError } {
+    let end = std.num.min(raw.len, MAX_HTTP_METADATA_BYTES)
+    let offset = 0u64
+    let remaining = redirects
+    while offset < end {
+        let line_end = std.bytes.find_byte(raw, offset, end, 10u8)
+        if line_end == end || line_end == offset { break }
+        let status_line = raw[offset..if raw[line_end - 1] == 13u8 { line_end - 1 } else { line_end }]
+        let first_space = std.bytes.find_byte(status_line, 0, status_line.len, 32u8)
+        let status_end = first_space + 4
+        if status_end > status_line.len || first_space < 6 { break }
+        let version = std.text.from_utf8_lossy(status_line[0..first_space])
+        if !version.starts_with("HTTP/") { break }
+        let digits = std.text.from_utf8_lossy(status_line[first_space + 1..status_end])
+        let code = std.num.parse_u64(digits) ?? break
+        offset = line_end + 1
+        while offset < end {
+            let header_end = std.bytes.find_byte(raw, offset, end, 10u8)
+            if header_end == end { break }
+            let blank = header_end == offset || (header_end == offset + 1 && raw[offset] == 13u8)
+            offset = header_end + 1
+            if blank {
+                if code >= 100 && code < 200 && code != 101 { break }
+                if remaining > 0 && code >= 300 && code < 400 {
+                    remaining -= 1
+                    break
+                }
+                if remaining != 0 || code != status { fail RunError { message: error.clone() } }
+                let reason = if code >= 400 && version.starts_with("HTTP/1.") {
+                    escape_http_reason(status_line[std.num.min(status_end + 1, status_line.len)..status_line.len])
+                } else {
+                    http_reason(code)
+                }
+                return (offset, move reason)
+            }
+        }
+    }
+    fail RunError { message: error.clone() }
+}
+
+priv fn escape_http_reason(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let escaped = ""
+    for byte in bytes {
+        match byte {
+            0u8 => escaped.push("\\0"),
+            9u8 => escaped.push("\\t"),
+            13u8 => escaped.push("\\r"),
+            34u8 => escaped.push("\\\""),
+            92u8 => escaped.push("\\\\"),
+            _ => {
+                if byte >= 32u8 && byte <= 126u8 {
+                    std.text.push_char(mut escaped, std.text.Char(byte.to_u32()))
+                } else {
+                    let high = (byte >> 4).to_u64()
+                    let low = (byte & 15u8).to_u64()
+                    escaped.push("\\x")
+                    escaped.push(digits[high..high + 1])
+                    escaped.push(digits[low..low + 1])
+                }
+            },
+        }
+    }
+    move escaped
+}
+
+// HTTP/2 and HTTP/3 have no reason phrase on the wire.
+priv fn http_reason(code: u64) -> str {
+    match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "<unknown status code>",
+    }
+}

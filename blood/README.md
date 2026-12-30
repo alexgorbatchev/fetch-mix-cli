@@ -11,7 +11,7 @@ blood/bin/fetch-mix --out-dir "My DJ Set" https://example.com/your-tracklist
 blood/bin/fetch-mix youtube --dry-run <VIDEO-ID>
 ```
 
-Web discovery uses curl and starts with MixesDB. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. Use `--interactive` (`-i`) to choose a numbered result. Empty, invalid, or closed input selects the first result. Agent and JSON modes always select the first result. YouTube mode reads comments with yt-dlp and can parse a recognizable tracklist locally. It does not download the video. Use `--no-cache` to bypass all tracklist cache reads and writes.
+Web discovery uses curl and starts with MixesDB. HTTP errors from the selected page include the status and final URL. Redirects with embedded credentials report the original URL. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. Use `--interactive` (`-i`) to choose a numbered result. Empty, invalid, or closed input selects the first result. Agent and JSON modes always select the first result. YouTube mode reads comments with yt-dlp and can parse a recognizable tracklist locally. It does not download the video. Use `--no-cache` to bypass all tracklist cache reads and writes.
 
 Downloads require fetch-track 1.4.0+, yt-dlp 2024.08.01+, and FFmpeg 4.4+. Each track is staged before it is published under a numbered filename. A manifest records the outcome of each track. Rerunning the same set resumes the incomplete tracks, and a changed tracklist needs a different output directory. Existing numbered files are never overwritten. The playlist uses relative filenames.
 

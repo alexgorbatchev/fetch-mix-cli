@@ -45,7 +45,8 @@ priv fn get_page(input: str, cancel: std.tasks.CancelSource) -> str
     command.args = [
         "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
         "--proto", "=http,https", "--proto-redir", "=http,https", "--globoff",
-        "--max-time", "20", "--compressed", "--", url.href(),
+        "--max-time", "20", "--compressed", "--include", "--suppress-connect-headers",
+        "--write-out", "\n%{num_redirects} %{response_code} %{url_effective}", "--", url.href(),
     ]
     let options = std.sys.SpawnOptions.piped()
     options.stdin = .Null
@@ -57,8 +58,9 @@ priv fn get_page(input: str, cancel: std.tasks.CancelSource) -> str
         fault => fail fault,
     }
     defer std.sys.IoChild.abort(move child)
-    let output = collect_stdout(mut child, { => check_cancel(cancel)? }, 21_000_000_000, error, error)?
-    std.bytes.Bytes.into_str(move output)?
+    let (output, status) = collect_child_stdout(mut child, { => check_cancel(cancel)? },
+        21_000_000_000, MAX_PAGE_BYTES + MAX_HTTP_METADATA_BYTES, error)?
+    page_response(output.view_of(), status, url.href(), error)?
 }
 
 priv fn html_to_tracklist(input: str) -> str fails { regex.Refused } {
