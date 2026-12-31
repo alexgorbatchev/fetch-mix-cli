@@ -75,14 +75,14 @@ Model support for structured output varies.
 
 - Release downloads and web requests use `curl`, so installing missing tools
   needs it.
-- A tracklist page larger than 8 MiB is refused.
 - Each track is downloaded into a private staging directory and linked into the
   output directory without overwriting, and the claim on an output directory is
   recorded under the cache directory.
 - Queries naming a non-HTTP address or carrying credentials are refused.
-- Comment data, extracted YouTube tracklists and raw tracklist wikitext share the
-  Rust CLI's cache. Pages converted from HTML are cached separately, because the
-  two builds convert them differently.
+- yt-dlp runs with `--ignore-config`, and the AI provider receives only each
+  candidate comment's text and like count under a request-local ID.
+- Both builds share one tracklist cache, but convert HTML pages to text
+  differently. A converted page is kept as whichever build fetched it wrote it.
 - `self upgrade` does not work on Windows. The repository publishes Rust
   releases, so upgrading a Blood build from the default source installs the Rust
   program.
