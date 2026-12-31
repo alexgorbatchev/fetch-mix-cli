@@ -1,6 +1,6 @@
 # fetch-mix in Blood
 
-Find a DJ set tracklist, preview its entries, and build a numbered playlist. The port uses Blood 0.0.26 and the pinned command kit, progress stream, and dependency manager. Its commands, flags, help, output, exit codes, events, and written files follow the Rust CLI.
+Find a DJ set tracklist, preview its entries, and build a numbered playlist. The port uses Blood 0.0.28 and the pinned command kit, progress stream, and dependency manager. Its commands, flags, help, output, exit codes, events, and written files follow the Rust CLI.
 
 ```sh
 just blood setup
