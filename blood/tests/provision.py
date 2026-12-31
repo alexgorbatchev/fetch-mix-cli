@@ -115,9 +115,11 @@ set -eu
 printf '%s\n' "$*" >> "$FIXTURE_ROOT/package.log"
 case "$*" in
     'install ffmpeg'|'install -y ffmpeg')
-        cp "$FIXTURE_ROOT/ffmpeg-install" "$FIXTURE_ROOT/bin/ffmpeg" ;;
-    'upgrade ffmpeg'|'install --only-upgrade -y ffmpeg')
-        cp "$FIXTURE_ROOT/ffmpeg-update" "$FIXTURE_ROOT/bin/ffmpeg" ;;
+        # As brew and apt do, installing over a current release upgrades it.
+        case "$("$FIXTURE_ROOT/bin/ffmpeg" -version 2>/dev/null || :)" in
+            'ffmpeg version 7.'*) cp "$FIXTURE_ROOT/ffmpeg-update" "$FIXTURE_ROOT/bin/ffmpeg" ;;
+            *) cp "$FIXTURE_ROOT/ffmpeg-install" "$FIXTURE_ROOT/bin/ffmpeg" ;;
+        esac ;;
     *) exit 2 ;;
 esac
 ''')
