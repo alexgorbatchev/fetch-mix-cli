@@ -1,7 +1,6 @@
 namespace fetch_mix_cli
 
 priv const MIXES_DB: str = "https://www.mixesdb.com/"
-priv const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024
 
 @derive(std.Json)
 priv struct Candidate {
@@ -59,7 +58,7 @@ priv fn get_page(input: str, cancel: std.tasks.CancelSource) -> str
     }
     defer std.sys.IoChild.abort(move child)
     let (output, status) = collect_child_stdout(mut child, { => check_cancel(cancel)? },
-        21_000_000_000, MAX_PAGE_BYTES + MAX_HTTP_METADATA_BYTES, error)?
+        21_000_000_000, error)?
     page_response(output.view_of(), status, url.href(), error)?
 }
 
@@ -117,6 +116,17 @@ priv fn append_query(mut url: str, pairs: Vec<(str, str)>) {
     }
 }
 
+/// The released tool's page address. It keys the shared page cache, so `$ & + : = @` stay literal.
+priv fn mixes_page_url(base: str, title: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, title.replace(" ", "_"))
+    for (escaped, literal) in [("%24", "$"), ("%26", "&"), ("%2B", "+"), ("%3A", ":"), ("%3D", "="), ("%40", "@")] {
+        encoded = encoded.replace(escaped, literal)
+    }
+    let root = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    "$root/w/$encoded"
+}
+
 priv fn mixes_candidates(base: str, query: str, cancel: std.tasks.CancelSource) -> Vec<Candidate>
     needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let endpoint = std.url.resolve(base, "/w/api.php")?.href()
@@ -124,9 +134,7 @@ priv fn mixes_candidates(base: str, query: str, cancel: std.tasks.CancelSource) 
     let response: SearchResponse = std.json.decode(get_page(endpoint, cancel)?)?
     let hits: Vec<Candidate> = []
     for item in response.query.search {
-        let page = "/w/"
-        std.url.encode_component(mut page, item.title.replace(" ", "_"))
-        hits.push(Candidate { title: item.title.clone(), url: std.url.resolve(base, page)?.href() })
+        hits.push(Candidate { title: item.title.clone(), url: mixes_page_url(base, item.title) })
     }
     move hits
 }
@@ -171,7 +179,7 @@ priv fn discover(input: str, candidate: str, cancel: std.tasks.CancelSource) -> 
 }
 
 /// The page's text, and whether it is raw wikitext that both builds read alike.
-priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSource) -> (str, bool)
+priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSource) -> str
     needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let url = http_url(candidate.url)?
     let content = ""
@@ -189,9 +197,9 @@ priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSourc
         content = raw ?? ""
     }
     if content.trim().is_empty() || std.text.lower(content.trim()).starts_with("<!doctype") {
-        return (html_to_tracklist(get_page(candidate.url, cancel)?)?, false)
+        return html_to_tracklist(get_page(candidate.url, cancel)?)?
     }
-    (move content, true)
+    move content
 }
 
 @derive(std.Json)
@@ -214,17 +222,15 @@ priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     check_cancel(cancel)?
     let shared = scrape_cache_name(candidate.url)
-    let key = raw_cache_name("page:${candidate.url}")
     let record: Option<CachedMarkdown> = try std.json.decode(cached_text(cache, shared))
     let content = if record is .Some(found) { found.markdown.clone() } else { "" }
-    if content.is_empty() { content = cached_text(cache, key) }
-    if !content.is_empty() {
-        let list = page_tracks(candidate, content, config, cancel)?
+    if content.is_empty() {
+        content = fetch_tracklist_text(candidate, cancel)?
         check_cancel(cancel)?
-        if !list.tracks.is_empty() { return move list }
+        // Kept before parsing, as the released tool does: a later run or provider reuses the page.
+        let kept = CachedMarkdown { url: candidate.url.clone(), markdown: content.clone() }
+        let _ = store_text(cache, shared, std.json.encode(kept))
     }
-    let (fetched, wikitext) = fetch_tracklist_text(candidate, cancel)?
-    content = move fetched
     let list = page_tracks(candidate, content, config, cancel)?
     check_cancel(cancel)?
     if list.tracks.is_empty() {
@@ -232,12 +238,6 @@ priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig
             ": $NO_PROVIDER"
         }
         fail RunError { message: "could not extract any tracks from the tracklist page$reason" }
-    }
-    if wikitext {
-        let kept = CachedMarkdown { url: candidate.url.clone(), markdown: move content }
-        let _ = store_text(cache, shared, std.json.encode(kept))
-    } else {
-        let _ = store_text(cache, key, content)
     }
     move list
 }

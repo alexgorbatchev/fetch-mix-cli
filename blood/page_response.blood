@@ -45,7 +45,7 @@ priv fn page_response(raw: [u8], exit: std.sys.Exit, requested: str, error: str)
         let category = if status < 500 { "client" } else { "server" }
         fail RunError { message: "HTTP status $category error ($status $reason) for url ($url)" }
     }
-    if !(exit is .Code { code: 0 }) || end - body_start > MAX_PAGE_BYTES {
+    if !(exit is .Code { code: 0 }) {
         fail RunError { message: error.clone() }
     }
     std.text.from_utf8_slice(raw[body_start..end])?

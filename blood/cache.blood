@@ -10,7 +10,8 @@ priv fn cache_directory(disabled: bool) -> str needs { std.sys.Env, std.sys.Fs }
     let base = match std.os.target() {
         .MacOs => if home.is_empty() { "" } else { std.path.join(home, "Library/Caches") },
         .Windows => std.sys.Env.var("LOCALAPPDATA") ?? "",
-        _ => std.sys.Env.var_non_empty("XDG_CACHE_HOME")
+        // A relative XDG_CACHE_HOME is ignored.
+        _ => std.sys.Env.var_non_empty("XDG_CACHE_HOME").filter { value => value.starts_with("/") }
             ?? if home.is_empty() { "" } else { std.path.join(home, ".cache") },
     }
     if base.is_empty() { ".tmp" } else { std.path.join(base, "fetch-mix") }
@@ -28,14 +29,9 @@ priv fn scrape_cache_name(url: str) -> str {
     "scrape_${std.enc.hex_str(digest)[0..16]}.json"
 }
 
-/// A cache of pages converted here, whose markdown differs from the released converter's.
-priv fn raw_cache_name(key: str) -> str {
-    "${std.enc.hex_32(std.hash.blake3(key))}.txt"
-}
-
 priv fn cached_text(directory: str, name: str) -> str needs { std.sys.Fs } {
     if directory.is_empty() { return "" }
-    let cached: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(directory, name), MAX_PAGE_BYTES)
+    let cached: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(directory, name))
     let .Some(content) = move cached else { return "" }
     std.text.from_utf8_slice(content.view_of()) ?? ""
 }

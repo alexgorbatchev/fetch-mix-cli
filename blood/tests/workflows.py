@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -280,14 +281,16 @@ def verify_cancellation(cli):
             assert_cancelled(cli, [*args, "-p", "litellm", "-m", "stall", base + "/page"], hosted, server, signum)
             assert server.gets[requests:] == ["/page"]
             assert [entry[0] for entry in server.calls[calls:]] == ["/v1/chat/completions"]
-            assert not output.exists() and not cache.exists()
+            assert not output.exists()
+            drop_page_cache(cache)
 
             requests, calls = len(server.gets), len(server.calls)
             assert_cancelled(cli, [*args, "-p", "litellm", base + "/large-page"],
                              hosted | {"FIXTURE_STALL_CONFIG": "1"}, server, signum)
             assert server.gets[requests:] == ["/large-page", "/stall"]
             assert len(server.calls) == calls
-            assert not output.exists() and not cache.exists()
+            assert not output.exists()
+            drop_page_cache(cache)
 
             calls = len(server.calls)
             assert_cancelled(cli, ["youtube", *args, "-p", "litellm", "-m", "stall", "abc123-De_f"],
@@ -298,6 +301,14 @@ def verify_cancellation(cli):
             for entry in cache.iterdir():
                 entry.unlink()
             cache.rmdir()
+
+
+def drop_page_cache(cache):
+    """A fetched page is cached before extraction, so cancelling extraction keeps it."""
+    entries = list(cache.iterdir())
+    assert [entry.name[:7] for entry in entries] == ["scrape_"], entries
+    entries[0].unlink()
+    cache.rmdir()
 
 
 def verify(cli):
@@ -363,8 +374,8 @@ def verify(cli):
         assert json.loads(run(*page_args, base + "/redirect/9").stdout)["status"] == "preview"
         failure = run(*page_args, base + "/redirect/10", status=1)
         assert json.loads(failure.stdout)["error"] == f"error following redirect for url ({base}/redirect/0)"
-        failure = run(*page_args, base + "/oversized", status=1)
-        assert json.loads(failure.stdout)["error"] == "Could not read the tracklist page within the request limits"
+        large = json.loads(run(*page_args, base + "/oversized").stdout)
+        assert [row["artist"] for row in large["tracks"]] == ["Ada"], "a page over 8 MiB was not read whole"
         assert not calls
 
         page = ["--json", "--dry-run", "--no-cache", base + "/page"]
@@ -464,7 +475,44 @@ def verify(cli):
                               env=cli_cache | configured).stdout) == ai_video
         assert resolved.read_bytes() == original
 
+        # The released tool's records: comment ids and authors are kept, and an empty list is an answer.
         resolved.unlink()
+        raw.unlink()
+        extractor.write_text(extractor.read_text().replace('"like_count": 2', '"like_count": 2, "id": "Ug1", "author": "Ada Fan"'))
+        run(*cached_video, "-m", "comments", env=cli_cache | configured)
+        kept = json.loads(raw.read_text())["comments"][0]
+        assert kept["id"] == "Ug1" and kept["author"] == "Ada Fan", kept
+
+        resolved.unlink()
+        raw.write_text(json.dumps({"title": "Empty", "comments": []}))
+        extractor.rename(disabled)
+        empty = run(*cached_video, env=cli_cache, status=1)
+        assert json.loads(empty.stdout)["error"] == "no comments found that look like a tracklist", empty.stdout
+
+        # A process yt-dlp leaves behind keeps the pipes open; its output is still used.
+        raw.unlink()
+        disabled.rename(extractor)
+        script = extractor.read_text()
+        extractor.write_text(script.replace("else\n", "else\n    /bin/sleep 30 &\n"))
+        assert json.loads(run(*cached_video, "-m", "comments", env=cli_cache | configured).stdout) == ai_video
+        extractor.write_text(script)
+
+        # Pages are shared with the released tool through scrape_<hash>.json, whatever their source.
+        shared = cache / f"scrape_{hashlib.sha256((base + '/page').encode()).hexdigest()[:16]}.json"
+        cached_page = ["--json", "--dry-run", base + "/page"]
+        fetched = run(*cached_page, env=cli_cache)
+        assert json.loads(shared.read_text())["url"] == base + "/page"
+        before = len(server.gets)
+        assert run(*cached_page, env=cli_cache).stdout == fetched.stdout and len(server.gets) == before
+        elsewhere = home / "scrape-entry.json"
+        elsewhere.write_text(json.dumps({"url": base + "/page", "markdown": "# Tracklist\nLinked - Entry\n" + " " * (8 * 1024 * 1024)}))
+        shared.unlink()
+        shared.symlink_to(elsewhere)
+        linked = json.loads(run(*cached_page, env=cli_cache).stdout)
+        assert [row["artist"] for row in linked["tracks"]] == ["Linked"] and len(server.gets) == before, linked
+        shared.unlink()
+
+        resolved.unlink(missing_ok=True)
         raw.write_text("{")
         run(*cached_video, env=cli_cache, status=1)
         assert not resolved.exists(), "a failed extraction must not be cached"

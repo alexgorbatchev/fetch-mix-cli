@@ -54,24 +54,27 @@ priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signa
     }
 }
 
+/// How long output pipes are still read after a child has exited.
+priv const OUTPUT_DRAIN_NS: u64 = 2_000_000_000
+
 priv fn collect_stdout(mut child: std.sys.IoChild, check: () -> () from { check } fails E, timeout: u64,
     limit_error: str, exit_error: str) -> std.bytes.Bytes
     needs { std.sys.Clock }
     fails { E, RunError, std.sys.IoError } {
-    let (bytes, status) = collect_child_stdout(mut child, check, timeout, MAX_PAGE_BYTES, limit_error)?
+    let (bytes, status) = collect_child_stdout(mut child, check, timeout, limit_error)?
     if status is .Code { code: 0 } { return move bytes }
     fail RunError { message: exit_error.clone() }
 }
 
 priv fn collect_child_stdout(mut child: std.sys.IoChild, check: () -> () from { check } fails E,
-    timeout: u64, max_bytes: u64, limit_error: str) -> (std.bytes.Bytes, std.sys.Exit)
+    timeout: u64, limit_error: str) -> (std.bytes.Bytes, std.sys.Exit)
     needs { std.sys.Clock } fails { E, RunError, std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
     let eof = false
     loop {
         check()?
-        if std.sys.Clock.now() - start >= timeout || bytes.len() > max_bytes {
+        if std.sys.Clock.now() - start >= timeout {
             fail RunError { message: limit_error.clone() }
         }
         if !eof {
@@ -213,12 +216,10 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
     let stdout_offset = 0u64
     let stderr_offset = 0u64
     let exit_time = 0u64
-    let start = std.sys.Clock.now()
     let poll = 25_000_000u64
     loop {
         check_cancel(cancel)?
         let now = std.sys.Clock.now()
-        if now - start >= 900_000_000_000u64 { fail RunError { message: "fetch-track timed out after 15 minutes" } }
         if !stdout_eof {
             stdout_eof = try { child.read_stdout_within(mut stdout, poll)? == 0 } catch {
                 std.sys.IoError { kind: .TimedOut, .. } => false,
@@ -231,7 +232,6 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
                 error => fail error,
             }
         }
-        if stdout.len() + stderr.len() > 8 * 1024 * 1024 { fail RunError { message: "fetch-track output exceeded 8 MiB" } }
         try {
             forward_available(stderr, stderr_eof, mut stderr_offset, true, settings, ui, track, mut progress, mut state)?
             forward_available(stdout, stdout_eof, mut stdout_offset, false, settings, ui, track, mut progress, mut state)?
@@ -248,8 +248,10 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
                 return exit
             }
             if exit_time == 0 { exit_time = now }
-            if now - exit_time >= 200_000_000 {
-                fail RunError { message: "A fetch-track subprocess held its output streams open after exit" }
+            // Something it left running holds the pipes: take what arrived, then finish.
+            if now - exit_time >= OUTPUT_DRAIN_NS {
+                stdout_eof = true
+                stderr_eof = true
             }
         }
     }

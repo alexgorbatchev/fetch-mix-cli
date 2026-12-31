@@ -2,14 +2,16 @@ namespace fetch_mix_cli
 
 @derive(std.Json)
 priv struct VideoComment {
-    text: str = ""
+    id: Option<str> = .None
+    author: Option<str> = .None
+    text: Option<str> = .None
     like_count: Option<i64> = .None
 }
 
 @derive(std.Json)
 priv struct VideoInfo {
-    title: str = ""
-    comments: Vec<VideoComment> = []
+    title: Option<str> = .None
+    comments: Option<Vec<VideoComment>> = .None
 }
 
 priv fn valid_video_id(input: str) -> bool {
@@ -58,12 +60,9 @@ priv fn fetch_comments(id: str, policy: Provisioning, cancel: std.tasks.CancelSo
     let errors = std.bytes.Bytes.new()
     let raw_eof = false
     let errors_eof = false
-    let start = std.sys.Clock.now()
+    let exit_time = 0u64
     loop {
         check_cancel(cancel)?
-        if std.sys.Clock.now() - start >= 90_000_000_000 || raw.len() + errors.len() > MAX_PAGE_BYTES {
-            fail RunError { message: "YouTube comments exceeded the request limits" }
-        }
         if !raw_eof {
             raw_eof = try { child.read_stdout_within(mut raw, 25_000_000)? == 0 } catch {
                 std.sys.IoError { kind: .TimedOut, .. } => false,
@@ -76,9 +75,18 @@ priv fn fetch_comments(id: str, policy: Provisioning, cancel: std.tasks.CancelSo
                 error => fail error,
             }
         }
-        if !raw_eof || !errors_eof { continue }
-        let status = child.wait_within(50_000_000)?
+        let drained = raw_eof && errors_eof
+        let status = if drained { child.wait_within(50_000_000)? } else { child.try_wait()? }
         if status is .Some(exit) {
+            if !drained {
+                let now = std.sys.Clock.now()
+                if exit_time == 0 { exit_time = now }
+                if now - exit_time >= OUTPUT_DRAIN_NS {
+                    raw_eof = true
+                    errors_eof = true
+                }
+                continue
+            }
             check_cancel(cancel)?
             if exit is .Code { code: 0 } { break }
             let problem = sanitize_stderr(std.text.from_utf8_lossy(errors.view_of()))
@@ -112,9 +120,12 @@ priv fn tracklist_comment(text: str) -> bool {
 /// metadata leaves the machine.
 priv fn comment_candidates(info: VideoInfo) -> Vec<AiComment> {
     let candidates: Vec<AiComment> = []
-    for comment in info.comments {
-        if !tracklist_comment(comment.text) { continue }
-        candidates.push(AiComment { id: "", text: comment.text.clone(), like_count: comment.like_count ?? 0 })
+    if info.comments is .Some(comments) {
+        for comment in comments {
+            let text = comment.text.clone() ?? ""
+            if !tracklist_comment(text) { continue }
+            candidates.push(AiComment { id: "", text: move text, like_count: comment.like_count ?? 0 })
+        }
     }
     candidates.sort_by() { a, b => b.like_count.cmp(a.like_count) }
     for i in 0u64..candidates.len() {
@@ -159,7 +170,7 @@ priv fn read_video_info(id: str, cache: str, policy: Provisioning, cancel: std.t
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
     let name = "yt_cache_$id.json"
     let cached: Option<VideoInfo> = try std.json.decode(cached_text(cache, name))
-    if cached is .Some(info) && !info.comments.is_empty() { return move info }
+    if cached is .Some(info) { return move info }
 
     let raw = fetch_comments(id, policy, cancel)?
     let info: VideoInfo = try { std.json.decode(raw)? } catch {
@@ -181,7 +192,8 @@ priv fn read_video(id: str, cache: str, config: Option<AiConfig>, policy: Provis
     }
 
     let info = read_video_info(id, cache, policy, cancel)?
-    let title = if info.title.is_empty() { "YouTube $id" } else { info.title.clone() }
+    let title = info.title.clone() ?? ""
+    if title.is_empty() { title = "YouTube $id" }
     let extracted = extract_comment_tracks(info, config, cancel)?
     check_cancel(cancel)?
     let resolved = CachedVideoTracks {
@@ -201,11 +213,11 @@ test "recognizes YouTube IDs and accepts only known video paths" {
 
 test "offers only timestamped comments to the model, most liked first" {
     let info = VideoInfo {
-        comments: [
-            VideoComment { text: "Great set!\nI listened twice.\nMore please.", like_count: .Some(1000) },
-            VideoComment { text: "00:00 Ada - First\n05:23 Lin - Second\n10:42 Jo - Third", like_count: .Some(1) },
-            VideoComment { text: "00:00 Ada - Only\n05:23 Lin - Other\n10:42 Jo - Last", like_count: .Some(7) },
-        ],
+        comments: .Some([
+            VideoComment { text: .Some("Great set!\nI listened twice.\nMore please."), like_count: .Some(1000) },
+            VideoComment { text: .Some("00:00 Ada - First\n05:23 Lin - Second\n10:42 Jo - Third"), like_count: .Some(1) },
+            VideoComment { text: .Some("00:00 Ada - Only\n05:23 Lin - Other\n10:42 Jo - Last"), like_count: .Some(7) },
+        ]),
     }
     let candidates = comment_candidates(info)
     assert candidates.len() == 2

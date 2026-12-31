@@ -17,3 +17,8 @@ test "discovery distinguishes direct pages from search-only addresses" {
     } catch { RunError { .. } => true }
     assert bad
 }
+
+test "addresses MixesDB pages as the released tool does, since the address keys the page cache" {
+    assert mixes_page_url("https://www.mixesdb.com/", r"A & B: C+D = @ $ (x)/y%24") ==
+        r"https://www.mixesdb.com/w/A_&_B:_C+D_=_@_$_%28x%29%2Fy%2524"
+}
