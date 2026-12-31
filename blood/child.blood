@@ -96,43 +96,109 @@ priv struct ChildProgress {
     message: str = ""
     error: str = ""
     percent: Option<f64> = .None
+    step: Option<u64> = .None
+    total_steps: Option<u64> = .None
     candidate: Option<std.json.Value> = .None
     result: Option<std.json.Value> = .None
+    subphase: Option<std.json.Value> = .None
+    metadata: Option<std.json.Value> = .None
 }
 
-priv fn forward_child(line: [u8], track: ProgressTrack, mut progress: Progress)
-    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.tasks.Tasks }
+/// Narrates a downloader event and passes it on as part of the mix: it names its track, and its
+/// completion becomes that track's share of the whole.
+/// A forwarded result names its file in the output directory, not in the private staging one.
+priv fn published(move result: Option<std.json.Value>, state: ChildResult) -> Option<std.json.Value> {
+    let .Some(value) = move result else { return .None }
+    let path = value_text(value, "path")
+    let prefix = "${state.stage}/"
+    if state.stage.is_empty() || !path.starts_with(prefix) { return .Some(move value) }
+    let file = std.path.join(state.directory, path[prefix.len()..path.len()].clone())
+    .Some(with_path(value, file))
+}
+
+priv fn forward_child(move event: ChildProgress, settings: DownloadOptions, ui: Ui, track: ProgressTrack,
+    mut progress: Progress, mut state: ChildResult)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { RunError } {
-    let event: ChildProgress = try { std.json.decode(std.text.from_utf8_lossy(line).trim())? } catch {
-        std.json.Bad { .. } => return,
+    let narrate = human(ui) && !settings.verbose
+    if event.kind == "phase_start" && narrate {
+        let step = match event.phase {
+            "search" => "Searching sources: ${settings.sources}",
+            "download" => "Downloading audio stream & artwork...",
+            "verify" => "Inspecting audio quality & spectrum...",
+            "metadata" => "Enriching metadata & cover art...",
+            _ => "",
+        }
+        if !step.is_empty() { say(ui, "  - $step")? }
+    } else if event.kind == "complete" {
+        if event.result is .Some(value) { state.result = .Some(value.clone()) }
+    } else if event.kind == "candidate_selected" {
+        if event.candidate is .Some(candidate) {
+            state.source = value_text(candidate, "url")
+            if narrate {
+                let seconds = if member(candidate, "duration_seconds") is .Some(v) { std.json.Value.as_f64(v) ?? 0.0 } else { 0.0 }
+                let length = if seconds > 0.0 { " [${value_text(candidate, "source")} ${duration_label(seconds)}]" } else { "" }
+                say(ui, "  - Selected: ${quoted(value_text(candidate, "title"))}$length")?
+            }
+        }
+    } else if event.kind == "error" {
+        state.error = event.error.clone()
     }
-    if event.kind.is_empty() { return }
-    let share = std.f64.clamp(event.percent ?? 0.0, 0.0, 100.0) / 100.0
-    let position = (track.index - 1).to_f64() + share
-    let percent = 10.0 + 89.0 * position / track.total_tracks.to_f64()
+    let percent = if event.percent is .Some(value) {
+        10.0 + 89.0 * ((track.index - 1).to_f64() + std.f64.clamp(value, 0.0, 100.0) / 100.0) / track.total_tracks.to_f64()
+    } else { 0.0 }
     emit(mut progress, ProgressEvent {
         kind: move event.kind, phase: move event.phase, message: move event.message, error: move event.error,
-        percent, step: .Some(track.index), total_steps: .Some(track.total_tracks), track: .Some(track.clone()),
-        candidate: move event.candidate, result: move event.result,
+        percent, step: move event.step, total_steps: move event.total_steps, track: .Some(track.clone()),
+        candidate: move event.candidate, result: published(move event.result, state), subphase: move event.subphase, metadata: move event.metadata,
     })?
 }
 
-priv fn forward_available(stdout: std.bytes.Bytes, eof: bool, mut offset: u64, track: ProgressTrack, mut progress: Progress)
-    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.tasks.Tasks }
-    fails { RunError } {
-    if progress.job_id.is_empty() { return }
-    let bytes = stdout.view_of()
-    while offset < bytes.len {
-        let end = std.bytes.find_byte(bytes, offset, bytes.len, 10u8)
-        if end == bytes.len && !eof { break }
-        forward_child(bytes[offset..end], track, mut progress)?
-        offset = if end < bytes.len { end + 1 } else { end }
+priv fn duration_label(seconds: f64) -> str {
+    let total = std.num.max(seconds, 0.0).to_u64()
+    if total >= 3600 {
+        "${total / 3600}:${two_digits(total / 60 % 60)}:${two_digits(total % 60)}"
+    } else {
+        "${total / 60}:${two_digits(total % 60)}"
     }
 }
 
-priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource, track: ProgressTrack, mut progress: Progress)
-    -> (str, str, std.sys.Exit)
-    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+/// Takes the complete lines that arrived on one stream. Events are forwarded; agents and verbose
+/// runs see everything else as it arrives.
+priv fn forward_available(bytes: std.bytes.Bytes, eof: bool, mut offset: u64, stderr: bool, settings: DownloadOptions,
+    ui: Ui, track: ProgressTrack, mut progress: Progress, mut state: ChildResult)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { RunError } {
+    let display = settings.verbose || !human(ui)
+    let view = bytes.view_of()
+    while offset < view.len {
+        let end = std.bytes.find_byte(view, offset, view.len, 10u8)
+        if end == view.len && !eof { break }
+        let line = std.text.from_utf8_lossy(view[offset..end])
+        offset = if end < view.len { end + 1 } else { end }
+        if stderr {
+            if line.len() > 1024 * 1024 && line.starts_with("{") { fail RunError { message: "invalid progress frame: line exceeds 1 MiB" } }
+            let event: Option<ChildProgress> = try std.json.decode(line.trim())
+            if event is .Some(found) && !found.kind.is_empty() {
+                forward_child(found.clone(), settings, ui, track, mut progress, mut state)?
+                continue
+            }
+        }
+        if stderr {
+            if display {
+                std.sys.Stdio.eprintln(cli_command_kit.display_message(line))
+            }
+            state.diagnostics.push(line)
+            state.diagnostics.push("\n")
+        } else if display {
+            say(ui, line)?
+        }
+    }
+}
+
+priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource, settings: DownloadOptions, ui: Ui,
+    track: ProgressTrack, mut progress: Progress, mut state: ChildResult) -> std.sys.Exit
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError } {
     check_cancel(cancel)?
     let options = std.sys.SpawnOptions.piped()
@@ -144,7 +210,8 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
     let stderr = std.bytes.Bytes.new()
     let stdout_eof = false
     let stderr_eof = false
-    let offset = 0u64
+    let stdout_offset = 0u64
+    let stderr_offset = 0u64
     let exit_time = 0u64
     let start = std.sys.Clock.now()
     let poll = 25_000_000u64
@@ -165,7 +232,10 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
             }
         }
         if stdout.len() + stderr.len() > 8 * 1024 * 1024 { fail RunError { message: "fetch-track output exceeded 8 MiB" } }
-        try { forward_available(stdout, stdout_eof, mut offset, track, mut progress)? } catch {
+        try {
+            forward_available(stderr, stderr_eof, mut stderr_offset, true, settings, ui, track, mut progress, mut state)?
+            forward_available(stdout, stdout_eof, mut stdout_offset, false, settings, ui, track, mut progress, mut state)?
+        } catch {
             error => {
                 check_cancel(cancel)?
                 fail error
@@ -175,7 +245,7 @@ priv fn run_downloader(command: std.sys.Command, cancel: std.tasks.CancelSource,
         if status is .Some(exit) {
             if stdout_eof && stderr_eof {
                 check_cancel(cancel)?
-                return (std.bytes.Bytes.into_str_lossy(move stdout), std.bytes.Bytes.into_str_lossy(move stderr), exit)
+                return exit
             }
             if exit_time == 0 { exit_time = now }
             if now - exit_time >= 200_000_000 {

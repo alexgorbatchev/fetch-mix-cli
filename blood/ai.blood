@@ -71,7 +71,7 @@ priv fn provider_rows() -> Vec<ProviderStatus> needs { std.sys.Env } {
     move rows
 }
 
-priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mode) -> str
+priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mode, width: u64) -> str
     needs { std.sys.Env } fails { RunError } {
     let rows = provider_rows()
     if inspect {
@@ -82,7 +82,7 @@ priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mo
                 return "provider: ${row.ID}\nname: ${row.Name}\ndefault_model: ${row.DefaultModel}\nenv_var: ${row.EnvVar}\nstatus: ${row.Status}\n"
             }
         }
-        fail RunError { message: "Choose a provider ID or name from 'fetch-mix ai list'" }
+        fail RunError { message: unknown_provider(name) }
     }
     if json { return "${std.json.encode(ProviderList { providers: move rows })}\n" }
     let text = ""
@@ -92,15 +92,11 @@ priv fn ai_output(inspect: bool, name: str, json: bool, mode: cli_command_kit.Mo
         }
         return move text
     }
-    let cells: Vec<Vec<str>> = [["Provider", "Default model", "Environment", "Configuration"]]
+    let cells: Vec<Vec<str>> = [["Provider", "Default model", "Environment", "Status"]]
     for row in rows {
         cells.push([row.ID.clone(), row.DefaultModel.clone(), row.EnvVar.clone(), row.Status.clone()])
     }
-    let widths = std.text.column_widths(cells)
-    for row in cells {
-        std.text.push_row(mut text, row, widths)
-    }
-    move text
+    boxed_table(cells, std.num.max(width, 80))
 }
 
 priv struct AiConfig {
@@ -110,13 +106,19 @@ priv struct AiConfig {
     key: str
 }
 
+priv fn unknown_provider(requested: str) -> str {
+    let ids: Vec<str> = []
+    for provider in providers() { ids.push(provider.id.clone()) }
+    "unknown AI provider ${quoted(requested)} (supported: ${std.text.join(ids, ", ")})"
+}
+
 priv fn validate_provider(requested: str) fails { RunError } {
     let id = std.text.lower(requested.trim())
     if id.is_empty() || id == "auto" { return }
     for provider in providers() {
         if provider.id == id { return }
     }
-    fail RunError { message: "Unknown AI provider; see 'fetch-mix ai list'" }
+    fail RunError { message: unknown_provider(requested) }
 }
 
 priv fn ai_config(requested: str, override: str) -> Option<AiConfig> needs { std.sys.Env } fails { RunError } {

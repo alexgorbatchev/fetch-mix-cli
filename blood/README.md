@@ -1,6 +1,6 @@
 # fetch-mix in Blood
 
-Find a DJ set tracklist, preview its entries, and build a numbered playlist. The port uses Blood 0.0.26 and the pinned command kit, progress stream, and dependency manager.
+Find a DJ set tracklist, preview its entries, and build a numbered playlist. The port uses Blood 0.0.26 and the pinned command kit, progress stream, and dependency manager. Its commands, flags, help, output, exit codes, events, and written files follow the Rust CLI.
 
 ```sh
 just blood setup
@@ -11,7 +11,7 @@ blood/bin/fetch-mix --out-dir "My DJ Set" https://example.com/your-tracklist
 blood/bin/fetch-mix youtube --dry-run <VIDEO-ID>
 ```
 
-Web discovery uses curl and starts with MixesDB. HTTP errors from the selected page include the status and final URL. Redirects with embedded credentials report the original URL. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. Use `--interactive` (`-i`) to choose a numbered result. Empty, invalid, or closed input selects the first result. Agent and JSON modes always select the first result. YouTube mode reads comments with yt-dlp and can parse a recognizable tracklist locally. It does not download the video. Use `--no-cache` to bypass all tracklist cache reads and writes.
+Web discovery uses curl and starts with MixesDB. HTTP errors from the selected page include the status and final URL. Redirects with embedded credentials report the original URL. Provide an exact page with `--candidate-url` or use `--list-candidates` to inspect search results. Use `--interactive` (`-i`) to choose a numbered result. Empty, invalid, or closed input selects the first result. Agent and JSON modes always select the first result. YouTube mode reads comments with yt-dlp and needs a configured AI provider to pick the tracklist out of them. It does not download the video. Use `--no-cache` to bypass all tracklist cache reads and writes.
 
 Downloads require fetch-track 1.4.0+, yt-dlp 2024.08.01+, and FFmpeg 4.4+. Each track is staged before it is published under a numbered filename. A manifest records the outcome of each track. Rerunning the same set resumes the incomplete tracks, and a changed tracklist needs a different output directory. Existing numbered files are never overwritten. The playlist uses relative filenames.
 
@@ -60,8 +60,9 @@ Set `--llm-provider <id>` (`-p`) to choose a provider explicitly or
 Provider priority, environment variable names, and defaults are in the
 [setup reference](../skills/fetch-mix/references/setup.md#ai-providers).
 A configured provider receives the selected page's text or multiline YouTube
-comments as source data and may incur charges. The local parser takes over if
-the request fails or returns no usable tracks. For YouTube, a successful AI
+comments as source data and may incur charges. For web pages, the local parser takes over if
+the request fails or returns no usable tracks. YouTube extraction reports the
+failure instead. For YouTube, a successful AI
 extraction is cached by video ID and reused without calling yt-dlp or the AI
 provider. Use `--no-cache` to re-extract with different provider settings. Web
 tracklists cache scraped page text and still use the configured provider on
@@ -69,6 +70,24 @@ repeat runs. AI requests use curl with a two-minute request limit. Ollama uses
 its native chat API and Anthropic uses tool output. Other providers use
 OpenAI-compatible chat completions.
 Model support for structured output varies.
+
+## Differences from the Rust CLI
+
+- `self upgrade` reports that there is no Blood release channel.
+- Interactive selection is a numbered prompt rather than an arrow-key menu.
+- Release downloads and web requests use `curl`, so network failures are worded
+  differently and installing missing tools needs it.
+- Each track is downloaded into a private staging directory before it is
+  published, and the claim on an output directory is recorded under the cache
+  directory.
+- Queries naming a non-HTTP address or carrying credentials are refused.
+- Cached discovery results are stored separately from the Rust CLI's cache.
+
+## Testing
+
+`FETCH_MIX_RUST_CLI="$PWD/bin/fetch-mix" just blood check` also compares a
+compiled Rust binary with the Blood one, both on argument handling and on full
+pipelines against loopback stubs.
 
 The smoke tests cover dependency commands with loopback release assets and a
 simulated package manager. The download fixture uses a loopback web server and

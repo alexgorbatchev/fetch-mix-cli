@@ -8,6 +8,8 @@ priv struct AiTrack { artist: str, title: str, timestamp: str }
 @derive(std.Json)
 priv struct AiSkipped { rawText: str, timestamp: str, reason: str }
 
+priv const NO_PROVIDER: str = "no AI provider configured; set OLLAMA_HOST, LITELLM_BASE_URL, GEMINI_API_KEY or OPENAI_API_KEY, or run 'fetch-mix ai' for details"
+
 @derive(std.Json)
 priv struct AiExtraction { found: bool, commentId: str, tracks: Vec<AiTrack>, skippedItems: Vec<AiSkipped> }
 
@@ -115,31 +117,24 @@ priv fn ai_transport(config: AiConfig, body: str, cancel: std.tasks.CancelSource
     std.bytes.Bytes.into_str_lossy(move reply)
 }
 
-priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>, cancel: std.tasks.CancelSource) -> Tracklist
+/// One extraction request. Transport and reply problems are reported as `RunError`.
+priv fn ai_request(provider: AiConfig, source: str, comments: bool, cancel: std.tasks.CancelSource) -> Tracklist
     needs { std.sys.Process, std.sys.Clock }
-    fails { Cancelled } {
-    let .Some(provider) = config else { return Tracklist {} }
-    let result: Option<AiExtraction> = try {
-        let reply = ai_transport(provider, ai_body(provider, source, !comment_ids.is_empty()), cancel)?
+    fails { Cancelled, RunError } {
+    let extracted: AiExtraction = try {
+        let reply = ai_transport(provider, ai_body(provider, source, comments), cancel)?
         check_cancel(cancel)?
-        .Some(ai_response(provider.id, reply)?)
+        ai_response(provider.id, reply)?
     } catch {
         Cancelled {} => fail Cancelled {},
-        RunError { .. } => .None,
-        std.sys.IoError { .. } => .None,
-        std.json.Bad { .. } => .None,
-        std.NotFound {} => .None,
+        RunError { message } => fail RunError { message: move message },
+        std.sys.IoError { .. } => fail RunError { message: "AI endpoint request failed" },
+        std.json.Bad { .. } => fail RunError { message: "AI response was not the requested tracklist JSON" },
+        std.NotFound {} => fail RunError { message: "AI response contains no text" },
     }
     check_cancel(cancel)?
-    let .Some(extracted) = move result else { return Tracklist {} }
-    if !extracted.found { return Tracklist {} }
-    if !comment_ids.is_empty() {
-        let matched = for id in comment_ids {
-            if id == extracted.commentId { break true }
-        } else { false }
-        if !matched { return Tracklist {} }
-    }
     let list = Tracklist {}
+    if !extracted.found { return move list }
     for track in extracted.tracks {
         let artist = track.artist.trim()
         let title = track.title.trim()
@@ -153,6 +148,17 @@ priv fn ai_extract(config: Option<AiConfig>, source: str, comment_ids: Vec<str>,
         list.skipped.push(SkippedItem { rawText: item.rawText.clone(), timestamp: item.timestamp.clone(), reason: item.reason.clone() })
     }
     move list
+}
+
+/// Page extraction is optional: any provider problem leaves the page to the local parser.
+priv fn ai_extract(config: Option<AiConfig>, source: str, cancel: std.tasks.CancelSource) -> Tracklist
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Cancelled } {
+    let .Some(provider) = config else { return Tracklist {} }
+    try { ai_request(provider, source, false, cancel)? } catch {
+        Cancelled {} => fail Cancelled {},
+        RunError { .. } => Tracklist {},
+    }
 }
 
 test "Anthropic tool result uses the same extraction schema" {

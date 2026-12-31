@@ -6,25 +6,6 @@ priv fn selection_index(input: str, count: u64) -> u64 {
     if index >= 1 && index <= count { index - 1 } else { 0 }
 }
 
-priv fn choose_candidate(candidates: Vec<Candidate>) -> u64
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Signals }
-    fails { Cancelled, std.sys.IoError, regex.Refused } {
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer close_signals(move signals)
-    let display = pattern(r"[\p{Cc}\p{Cf}]")?
-    std.sys.Stdio.write_err_bytes_no_sigpipe("Matching sets:\n")?
-    for i in 0u64..candidates.len() {
-        let title = replace_matches(candidates[i].title, display, " ")
-        std.sys.Stdio.write_err_bytes_no_sigpipe("  [${i + 1}] $title\n")?
-    }
-    std.sys.Stdio.write_err_bytes_no_sigpipe("Choose option (1-${candidates.len()}) [1]: ")?
-    let line = read_prompt_line() { check_signal(signals)? }?
-    let index = selection_index(line, candidates.len())
-    let title = replace_matches(candidates[index].title, display, " ")
-    std.sys.Stdio.write_err_bytes_no_sigpipe("Selected: $title\n")?
-    index
-}
-
 priv fn read_prompt_line(check: () -> () from { check } fails E) -> str
     needs { std.os.Libc } fails { E, std.sys.IoError } {
     let input = std.bytes.Bytes.new()

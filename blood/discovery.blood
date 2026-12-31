@@ -201,7 +201,7 @@ priv fn page_tracks(candidate: Candidate, content: str, config: Option<AiConfig>
     fails { Cancelled, regex.Refused } {
     if config.is_some() && !content.trim().is_empty() {
         let source = std.json.encode(PageSource { setTitle: candidate.title.clone(), content: content.clone() })
-        let extracted = ai_extract(config, source, [], cancel)?
+        let extracted = ai_extract(config, source, cancel)?
         if !extracted.tracks.is_empty() { return move extracted }
     }
     check_cancel(cancel)?
@@ -222,7 +222,12 @@ priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig
     content = fetch_tracklist_text(candidate, cancel)?
     let list = page_tracks(candidate, content, config, cancel)?
     check_cancel(cancel)?
-    if list.tracks.is_empty() { fail RunError { message: "No tracks found on the tracklist page" } }
+    if list.tracks.is_empty() {
+        let reason = if config.is_some() { "" } else {
+            ": $NO_PROVIDER"
+        }
+        fail RunError { message: "could not extract any tracks from the tracklist page$reason" }
+    }
     let _ = store_text(cache, key, content)
     move list
 }

@@ -68,6 +68,9 @@ priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, canc
         cli_deps.Error.Cancelled => fail Cancelled {},
         Cancelled {} => fail Cancelled {},
         RunError { message } => move message,
+        cli_deps.Error.UnsupportedPlatform => "no supported package manager for \"ffmpeg\"",
+        cli_deps.Error.Missing { name } => if dep.name == "ffmpeg" { "no supported package manager for \"ffmpeg\"" }
+            else { "$name is required to download releases" },
         std.sys.IoError { kind, .. } => kind.message(),
         err => "$err",
     }
@@ -82,7 +85,7 @@ priv fn installation_consent(missing: str, policy: Provisioning, cancel: std.tas
     needs { std.os.Libc, std.sys.Stdio } fails { Cancelled, std.sys.IoError } {
     if policy.auto_install { return true }
     if !policy.prompt { return false }
-    std.sys.Stdio.write_err_bytes_no_sigpipe("Missing or outdated dependencies: $missing\nInstall these dependencies? [y/N] ")?
+    std.sys.Stdio.write_err_bytes_no_sigpipe("Missing or outdated dependencies: $missing\nInstall them into the managed directory? [y/N]\n")?
     let line = read_prompt_line() { check_cancel(cancel)? }?
     check_cancel(cancel)?
     let answer = std.text.ascii_lower_str(line.trim())
@@ -98,15 +101,14 @@ priv fn preflight(tools: Vec<cli_deps.Dependency>, policy: Provisioning, cancel:
     for dep in tools {
         check_cancel(cancel)?
         let report = probe_tool(dep, directory, cancel)?
-        if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
+        if !report.satisfied() { missing.push(summary(report)) }
         reports.push(move report)
     }
     check_cancel(cancel)?
     if missing.is_empty() { return move reports }
     let names = std.text.join(missing, ", ")
     if !installation_consent(names, policy, cancel)? {
-        let hint = if policy.may_install { " or use --auto-install" } else { "" }
-        fail RunError { message: "Unsatisfied dependencies: $names. Run fetch-mix dependencies install$hint." }
+        fail RunError { message: "dependencies are unsatisfied: $names" }
     }
     std.sys.Stdio.write_err_bytes_no_sigpipe("Installing dependencies: $names\n")?
     let failures = ""
@@ -135,8 +137,10 @@ priv fn append_problem(mut output: str, problem: str) {
 @derive(std.Json)
 priv struct DependencyRecord {
     name: str
-    min_version: str
-    detected_version: str
+    @std.Json(rename: "minVersion")
+    minimum: str
+    @std.Json(rename: "detectedVersion")
+    detected: str
     installed: bool
     satisfied: bool
     @std.Json(omit_empty)
@@ -152,89 +156,134 @@ priv struct DependencyOutcome {
     error: str = ""
 }
 
-priv fn dependency_record(report: cli_deps.Report) -> DependencyRecord {
-    let error = match report.status {
-        .Missing => "not found in PATH or the managed directory",
-        .Unreadable => "could not determine the installed version",
-        .Outdated => "requires version ${report.minimum} or newer",
-        .Ready => "",
+priv fn install_address(name: str) -> str {
+    match name {
+        "fetch-track" => "https://github.com/alexgorbatchev/fetch-track-cli",
+        "yt-dlp" => "https://github.com/yt-dlp/yt-dlp#installation",
+        _ => "https://ffmpeg.org/download.html",
+    }
+}
+
+/// A tool's state, with the reason it falls short worded as the released CLI reports it.
+priv fn dependency_record(report: cli_deps.Report, agent: bool) -> DependencyRecord {
+    let name = report.name.clone()
+    let version = (report.version ?? "").clone()
+    let error = if report.satisfied() {
+        ""
+    } else if report.path.is_none() {
+        let hint = if agent { "version ${report.minimum} or newer" } else { install_address(name) }
+        "$name is missing in PATH; install $hint"
+    } else if version.is_empty() {
+        "could not parse $name version output"
+    } else {
+        "version $version is below required minimum ${report.minimum}"
     }
     DependencyRecord {
-        name: report.name.clone(), min_version: report.minimum.clone(), detected_version: (report.version ?? "").clone(),
+        name: move name, minimum: report.minimum.clone(), detected: move version,
         installed: report.path.is_some(), satisfied: report.satisfied(), error: move error,
     }
 }
 
-priv fn dependency_outcome(action: str, names: Vec<str>, machine: bool, cancel: std.tasks.CancelSource, mut result: DependencyOutcome)
+/// A tool as the released CLI names it in an unsatisfied-dependency message.
+priv fn summary(report: cli_deps.Report) -> str {
+    let found = (report.version ?? "").clone()
+    if report.path.is_some() && !found.is_empty() {
+        "${report.name} (installed $found, required >= ${report.minimum})"
+    } else {
+        "${report.name} (not installed, required >= ${report.minimum})"
+    }
+}
+
+/// Installs or updates the named tools, or every unsatisfied (install) or known (update) one.
+/// A failure does not keep the others from changing.
+priv fn change_dependencies(update: bool, names: Vec<str>, cancel: std.tasks.CancelSource, mut changed: Vec<str>, mut problems: str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { Cancelled, RunError } {
     let directory = managed_directory()?
     let tools = required_tools()
-    let update = action == "update"
-    if action != "verify" {
-        let requested = names.clone()
-        if requested.is_empty() {
-            for dep in tools { requested.push(dep.name.clone()) }
-        }
-        let seen: Vec<str> = []
-        for name in requested {
-            check_cancel(cancel)?
-            if seen.contains(name) { continue }
-            seen.push(name.clone())
-            let selected: Option<cli_deps.Dependency> = .None
-            for dep in tools {
-                if dep.name == name { selected = .Some(dep.clone()); break }
-            }
-            let .Some(dep) = move selected else {
-                append_problem(mut result.error, "Unknown dependency: $name")
-                continue
-            }
-            if !update && names.is_empty() && probe_tool(dep, directory, cancel)?.satisfied() { continue }
-            try {
-                change_tool(dep, directory, update, cancel)?
-                result.changed.push(name.clone())
-            } catch {
-                RunError { message } => append_problem(mut result.error, message),
-                _ => ?,
-            }
-        }
-    }
-    if action == "verify" || machine {
-        let missing: Vec<str> = []
+    let requested = names.clone()
+    if requested.is_empty() {
         for dep in tools {
-            check_cancel(cancel)?
-            let report = probe_tool(dep, directory, cancel)?
-            if !report.satisfied() { missing.push("${dep.name} >= ${dep.minimum}") }
-            result.dependencies.push(dependency_record(report))
-        }
-        if !missing.is_empty() {
-            append_problem(mut result.error, "Unsatisfied dependencies: ${std.text.join(missing, ", ")}")
+            if update || !probe_tool(dep, directory, cancel)?.satisfied() { requested.push(dep.name.clone()) }
         }
     }
-    check_cancel(cancel)?
+    for name in requested {
+        check_cancel(cancel)?
+        let selected: Option<cli_deps.Dependency> = .None
+        for dep in tools {
+            if dep.name == std.text.ascii_lower_str(name) { selected = .Some(dep.clone()); break }
+        }
+        let .Some(dep) = move selected else {
+            append_problem(mut problems, "$name: unknown dependency \"$name\"")
+            continue
+        }
+        try {
+            change_tool(dep, directory, update, cancel)?
+            changed.push(name.clone())
+        } catch {
+            RunError { message } => append_problem(mut problems, message),
+            _ => ?,
+        }
+    }
 }
 
-priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cli_command_kit.Mode) -> (str, u8)
+/// Checks every tool. The result names the unsatisfied ones.
+priv fn verify_dependencies(agent: bool, cancel: std.tasks.CancelSource, mut records: Vec<DependencyRecord>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { Cancelled, RunError } {
+    let directory = managed_directory()?
+    let missing: Vec<str> = []
+    for dep in required_tools() {
+        let report = probe_tool(dep, directory, cancel)?
+        if !report.satisfied() { missing.push(summary(report)) }
+        records.push(dependency_record(report, agent))
+    }
+    check_cancel(cancel)?
+    if missing.is_empty() { return "" }
+    "dependencies are unsatisfied: ${std.text.join(missing, ", ")}"
+}
+
+priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cli_command_kit.Mode) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let agent = mode == .Agent
+    let update = action == "update"
+    let changing = action != "verify"
+    if changing && !agent && !machine {
+        let verb = if update { "Updating" } else { "Installing" }
+        let line = if !names.is_empty() { "$verb ${std.text.join(names, ", ")}...\n" }
+            else if update { "Updating all dependencies to latest versions...\n" }
+            else { "Checking and installing missing dependencies...\n" }
+        let _ = std.sys.Stdio.write_out_no_sigpipe(line) ?? ()
+    }
     let result = DependencyOutcome {}
     let cancelled = try {
-        with_cancellation() { cancel => dependency_outcome(action, names, machine, cancel, mut result)? }?
+        with_cancellation() { cancel =>
+            if changing {
+                let problems = ""
+                change_dependencies(update, names, cancel, mut result.changed, mut problems)?
+                result.error = move problems
+            }
+            if machine || !changing {
+                let missing = verify_dependencies(agent, cancel, mut result.dependencies)?
+                if !missing.is_empty() { append_problem(mut result.error, missing) }
+            }
+        }?
         false
     } catch {
-        Cancelled {} => { append_problem(mut result.error, "Cancelled"); true },
-        RunError { message } => { append_problem(mut result.error, message); false },
-        std.sys.IoError { kind, .. } => { append_problem(mut result.error, kind.message()); false },
+        Cancelled {} => { result.error = "cancelled"; true },
+        RunError { message } => { result.error = move message; false },
+        std.sys.IoError { kind, .. } => { result.error = kind.message(); false },
     }
-    let code = if cancelled { 130u8 } else if result.error.is_empty() { 0u8 } else { 1u8 }
-    if code != 0 { result.status = "error" }
-    if machine { return ("${std.json.encode(result)}\n", code) }
+    if !result.error.is_empty() { result.status = "error" }
     let output = ""
-    if action == "verify" {
+    if machine {
+        output = "${std.json.encode(result)}\n"
+    } else if !changing {
         for record in result.dependencies {
-            let version = if record.detected_version.is_empty() { "unknown" } else { record.detected_version.clone() }
+            let version = if record.detected.is_empty() { "unknown" } else { record.detected.clone() }
             let name = record.name
-            let min = record.min_version
-            output.push(if mode == .Agent {
+            let min = record.minimum
+            output.push(if agent {
                 if record.satisfied { "$name: ok (version $version, min $min)\n" }
                 else if !record.installed { "$name: missing\n" }
                 else { "$name: fail (version $version, min $min)\n" }
@@ -246,21 +295,21 @@ priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cl
                 "$name: $version (min $min) [FAIL] - ${record.error}\n"
             })
         }
-        if mode == .Agent { output.push("status: ${result.status}\n") }
-        else if code == 0 { output.push("\nAll required dependencies are installed and operational.\n") }
+        if agent && !result.dependencies.is_empty() { output.push("status: ${result.status}\n") }
+        else if !agent && result.error.is_empty() { output.push("\nAll required dependencies are installed and operational.\n") }
     } else {
-        let done = if action == "update" { "updated" } else { "installed" }
+        let done = if update { "updated" } else { "installed" }
         for name in result.changed {
-            output.push(if mode == .Agent { "OK: $done $name\n" } else { "[OK] $name $done successfully.\n" })
+            output.push(if agent { "OK: $done $name\n" } else { "[OK] $name $done successfully.\n" })
         }
-        if code == 0 && result.changed.is_empty() {
-            output.push(if mode == .Agent { "status: satisfied\n" } else { "All dependencies are already satisfied.\n" })
+        if result.error.is_empty() && result.changed.is_empty() {
+            output.push(if agent { "status: satisfied\n" } else { "All dependencies are already satisfied.\n" })
         }
     }
-    if code != 0 {
-        let _ = std.sys.Stdio.write_err_bytes_no_sigpipe(cli_command_kit.failure(mode, result.error).text) ?? ()
-    }
-    (move output, code)
+    try { std.sys.Stdio.write_out_no_sigpipe(output)? } catch { std.sys.IoError { .. } => return 1 }
+    if result.error.is_empty() { return 0 }
+    let _ = cli_command_kit.write(failed(mode, result.error)) ?? 1
+    if cancelled { 130 } else { 1 }
 }
 
 @derive(std.Json)

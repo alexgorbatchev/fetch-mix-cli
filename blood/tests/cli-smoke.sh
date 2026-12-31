@@ -15,12 +15,17 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# A provider configured in the caller's environment would receive fixture content.
+unset ANTHROPIC_API_KEY DEEPSEEK_API_KEY GEMINI_API_KEY GROQ_API_KEY LITELLM_API_BASE LITELLM_API_KEY \
+    LITELLM_BASE_URL LITELLM_KEY LITELLM_MODEL LITELLM_URL OLLAMA_HOST OLLAMA_MODEL OLLAMA_URL \
+    OPENAI_API_KEY OPENAI_BASE_URL OPENROUTER_API_KEY
+
 AGENT=0 COLUMNS=96 "$cli" --help >"$tmp/root-help"
-grep -Fq 'youtube, yt <URL OR ID>' "$tmp/root-help"
-grep -Fq 'completion <SHELL>' "$tmp/root-help"
+grep -Fq 'youtube [url-or-id]...' "$tmp/root-help"
+grep -Fq 'completion <shell>' "$tmp/root-help"
 grep -Fxq 'Use "fetch-mix [command] --help" for more information about a command.' "$tmp/root-help"
 AGENT=0 COLUMNS=96 "$cli" ai --help >"$tmp/ai-help"
-grep -Fq 'inspect, show, get [ID OR NAME]' "$tmp/ai-help"
+grep -Fq 'inspect [provider]' "$tmp/ai-help"
 grep -Fxq 'Use "fetch-mix ai [command] --help" for more information about a command.' "$tmp/ai-help"
 
 printf '<h1>Tracklist</h1><p>[00:00] Ada - First</p><p>[05:23] Lin - Second</p>\n' > "$tmp/loopback-set.html"
@@ -54,6 +59,30 @@ jq -e --arg url "$url" '.status == "preview" and .source_url == $url and
     [["Ada", "First", "00:00", "planned"], ["Lin", "Second", "05:23", "planned"]]' "$tmp/preview.json" >/dev/null
 
 mkdir "$tmp/bin"
+# Sends one line to the progress destination the parent asked for, as fetch-track does.
+cat > "$tmp/bin/emit-event" <<'FIXTURE'
+#!/usr/bin/env python3
+import os
+import socket
+import sys
+
+target, text = sys.argv[1], sys.argv[2]
+# A line too long for an argument arrives on stdin.
+line = ((sys.stdin.read() if text == "-" else text) + "\n").encode()
+if target.startswith("unix://"):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.connect(target[len("unix://"):])
+        peer.sendall(line)
+elif target.startswith("tcp://"):
+    host, port = target[len("tcp://"):].rsplit(":", 1)
+    with socket.create_connection((host, int(port))) as peer:
+        peer.sendall(line)
+elif target.startswith("fd://"):
+    os.write(int(target[len("fd://"):]), line)
+else:
+    os.write(1 if target == "stdout" else 2, line)
+FIXTURE
+chmod +x "$tmp/bin/emit-event"
 cat > "$tmp/bin/fetch-track" <<'FIXTURE'
 #!/bin/sh
 set -eu
@@ -62,9 +91,11 @@ if [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 output=
+target=stderr
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --out-dir) output=$2; shift 2 ;;
+        --progress-target) target=$2; shift 2 ;;
         --) shift; break ;;
         *) shift ;;
     esac
@@ -72,7 +103,7 @@ done
 [ "$#" -eq 1 ]
 printf '%s\n' "$1" >> "$FETCH_MIX_FIXTURE_LOG"
 if [ "${FETCH_MIX_CANCEL_READY:-}" ] && [ "$1" = 'Lin - Second' ]; then
-    exec python3 -c '
+    FIXTURE_TARGET=$target exec python3 -c '
 import os
 import json
 from pathlib import Path
@@ -81,7 +112,11 @@ import time
 
 with subprocess.Popen(["sleep", "4"]) as grandchild:
     message = "fixture transfer" + "x" * int(os.environ.get("FETCH_MIX_CANCEL_FILL", "0"))
-    print(json.dumps(dict(type="progress", phase="download", percent=25, message=message)), flush=True)
+    line = json.dumps(dict(type="progress", phase="download", percent=25, message=message))
+    # The parent stops reading under backpressure, so the send must not delay readiness.
+    emitter = subprocess.Popen(["emit-event", os.environ["FIXTURE_TARGET"], "-"], stdin=subprocess.PIPE, text=True)
+    emitter.stdin.write(line)
+    emitter.stdin.close()
     Path(os.environ["FETCH_MIX_CANCEL_READY"]).write_text(f"{os.getpid()} {grandchild.pid}")
     time.sleep(4)
 '
@@ -92,7 +127,7 @@ if [ "$1" = 'Lin - Second' ] && [ "${FETCH_MIX_FAIL_SECOND:-0}" = 1 ]; then
 fi
 test -n "$output"
 ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:duration=0.05' "$output/$1.wav"
-jq -cn --arg path "$output/$1.wav" '{"type":"complete","result":{"path":$path,"duration_seconds":0.05,"bandwidth_hz":22050,"bandwidth_rating":"fixture"}}'
+emit-event "$target" "$(jq -cn --arg path "$output/$1.wav" '{"type":"complete","result":{"path":$path,"duration_seconds":0.05,"bandwidth_hz":22050,"bandwidth_rating":"fixture"}}')"
 FIXTURE
 cat > "$tmp/bin/yt-dlp" <<'FIXTURE'
 #!/bin/sh
@@ -151,11 +186,13 @@ for signum in (signal.SIGINT, signal.SIGTERM):
         stdout, _ = process.communicate(timeout=2)
         assert process.returncode == 130, (process.returncode, stdout, events.read_text())
     result = json.loads(stdout)
-    assert result == {"status": "error", "error": "Cancelled"}, result
+    assert (result["status"], result["error"]) == ("error", "cancelled"), result
+    assert [track["status"] for track in result["tracks"]] == ["completed", "pending"], result
     with (output / "mix_manifest.json").open() as manifest:
         assert [track["status"] for track in json.load(manifest)["tracks"]] == ["completed", "pending"]
     assert (output / "01 - Ada - First.wav").is_file() and not list(output.glob(".fetch-mix-track*"))
-    records = [json.loads(line) for line in events.read_text().splitlines()]
+    # Narration shares stderr with the events.
+    records = [json.loads(line) for line in events.read_text().splitlines() if line.startswith("{")]
     forwarded, = (record for record in records if record.get("message") == "fixture transfer")
     assert forwarded["track"]["index"] == 2 and forwarded["percent"] == 65.625, forwarded
     assert records[-1]["type"] == "error" and "track" not in records[-1], records[-1]
@@ -165,7 +202,7 @@ for signum in (signal.SIGINT, signal.SIGTERM):
 
 ready = root / "backpressure.ready"
 output = root / "backpressure"
-env = dict(os.environ, FETCH_MIX_CANCEL_READY=str(ready), FETCH_MIX_CANCEL_FILL=str(1024 * 1024))
+env = dict(os.environ, FETCH_MIX_CANCEL_READY=str(ready), FETCH_MIX_CANCEL_FILL=str(900 * 1024))
 reader, writer = os.pipe()
 try:
     with subprocess.Popen(
@@ -181,7 +218,7 @@ try:
         process.send_signal(signal.SIGTERM)
         stdout, stderr = process.communicate(timeout=3)
         assert process.returncode == 130, (process.returncode, stdout, stderr)
-        assert json.loads(stdout)["error"] == "Cancelled"
+        assert json.loads(stdout)["error"] == "cancelled"
 finally:
     os.close(reader)
     os.close(writer)
@@ -201,8 +238,11 @@ esac
 jq -cn '{title: "Comment Set", comments: [{text: "[00:00] Ada - First\n[05:23] Lin - Second\n[10:42] Jo - Third", like_count: 22}]}'
 FIXTURE
 chmod +x "$tmp/bin/yt-dlp"
-"$cli" youtube --json --no-cache --dry-run --out-dir "$tmp/preview" abc123-De_f >"$tmp/video.json"
-jq -e '.status == "preview" and .title == "Comment Set" and (.tracks | length) == 3' "$tmp/video.json" >/dev/null
+# Comment extraction needs an AI provider; tests/workflows.py covers the configured case.
+if "$cli" youtube --json --no-cache --dry-run --out-dir "$tmp/preview" abc123-De_f >"$tmp/video.json"; then
+    exit 1
+fi
+jq -e '.status == "error" and (.error | startswith("no AI provider configured"))' "$tmp/video.json" >/dev/null
 test ! -e "$tmp/preview"
 
 if [ -n "${FETCH_MIX_NATIVE_TRACK:-}" ]; then

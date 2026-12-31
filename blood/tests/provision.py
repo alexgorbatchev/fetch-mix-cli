@@ -239,7 +239,7 @@ exec /bin/sleep 6
                 time.sleep(0.02)
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=2)
-            assert process.returncode == 130 and json.loads(stdout)["error"] == "Cancelled", (stdout, stderr)
+            assert process.returncode == 130 and json.loads(stdout)["error"] == "cancelled", (stdout, stderr)
             status = subprocess.run(
                 ["/bin/ps", "-o", "stat=", "-p", ready.read_text().strip()],
                 capture_output=True, text=True, timeout=2,
@@ -311,7 +311,7 @@ def interrupt_dependency(cli, env, signum, *args, package=False):
                 raise AssertionError(f"{args}: CLI still waiting after parent-only {signum.name}") from None
             assert process.returncode == 130, (args, stdout, stderr)
             result = json.loads(stdout)
-            assert result["status"] == "error" and result["error"] == "Cancelled", result
+            assert result["status"] == "error" and result["error"] == "cancelled", result
             assert not result.get("changed") and not result.get("dependencies"), result
             if not package:
                 assert isolated, (args, group, children)
@@ -432,13 +432,13 @@ def verify_updates(cli, root, endpoint, tone, server):
     server.version = "1.31.0"
     update = machine(cli, env, "deps", "upgrade", "fetch-track", "ffmpeg")
     assert update["changed"] == ["fetch-track", "ffmpeg"], update
-    assert [r["detected_version"] for r in update["dependencies"]] == ["1.31.0", "2026.01.01", "7.1"], update
+    assert [r["detectedVersion"] for r in update["dependencies"]] == ["1.31.0", "2026.01.01", "7.1"], update
     server.version = "1.32.0"
     server.corrupt = True
     failed = machine(cli, env, "deps", "update", "unknown", "fetch-track", code=1)
-    assert failed["changed"] == [] and "Unknown dependency" in failed["error"], failed
+    assert failed["changed"] == [] and 'unknown dependency "unknown"' in failed["error"], failed
     assert "ChecksumMismatch" in failed["error"], failed
-    assert failed["dependencies"][0]["detected_version"] == "1.31.0", failed
+    assert failed["dependencies"][0]["detectedVersion"] == "1.31.0", failed
     managed = root / "data/fetch-mix/bin"
     executable(managed / "yt-dlp", "#!/bin/sh\necho 2026.02.01\n")
     executable(root / "bin/yt-dlp", "#!/bin/sh\necho 2023.01.01\n")

@@ -1,0 +1,155 @@
+namespace fetch_mix_cli
+
+priv const PROGRAM: str = "fetch-mix"
+
+priv fn skill_source() -> cli_command_kit.SkillSource {
+    cli_command_kit.SkillSource { repository: "alexgorbatchev/fetch-mix-cli", branch: "main" }
+}
+
+priv fn switch(id: str, help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: id.clone(), long: id.clone(), help: help.clone(), default: .Some("false") }
+}
+
+/// A free-form option. Help names its type `string` unless the caller changes `kind`.
+priv fn free_option(id: str, value_name: str, help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: id.clone(), long: id.clone(), value_name: value_name.clone(), kind: "string", help: help.clone(), allow_empty: true }
+}
+
+/// Help names every defaulted option's type, while usage errors name the option.
+priv fn defaulted(id: str, fallback: str, help: str) -> cli_command_kit.TreeParam {
+    let param = free_option(id, id, help)
+    param.default = .Some(fallback.clone())
+    param.placeholder = "string"
+    param
+}
+
+priv fn lettered(move param: cli_command_kit.TreeParam, short: str) -> cli_command_kit.TreeParam {
+    param.short = short.clone()
+    param
+}
+
+priv fn global_switch(id: str, short: str, help: str) -> cli_command_kit.TreeParam {
+    let param = switch(id, help)
+    param.short = short.clone()
+    param.global = true
+    param
+}
+
+priv fn json_flag() -> cli_command_kit.TreeParam { global_switch("json", "", "Print one structured JSON result") }
+priv fn verbose_flag() -> cli_command_kit.TreeParam { global_switch("verbose", "v", "Show downloader diagnostics") }
+
+priv fn help_flag(help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: "help", short: "h", long: "help", help: help.clone() }
+}
+
+/// A command's own parameters followed by the global flags and help, as the released help lists them.
+priv fn with_globals(move params: Vec<cli_command_kit.TreeParam>, help: str) -> Vec<cli_command_kit.TreeParam> {
+    params.push(json_flag())
+    params.push(verbose_flag())
+    params.push(help_flag(help))
+    params
+}
+
+/// The acquisition arguments. The root and `youtube` each keep their own values, so `prefix`
+/// tells them apart.
+priv fn pipeline(prefix: str, value_name: str, help: str) -> Vec<cli_command_kit.TreeParam> {
+    let query = cli_command_kit.TreeParam {
+        id: "query", value_name: value_name.clone(), kind: "value", multiple: true, allow_empty: true, help: help.clone(),
+    }
+    let out_dir = free_option("out-dir", "out-dir", "Output directory; default is the current directory plus the mix title")
+    out_dir.short = "o"
+    out_dir.kind = "path"
+    out_dir.placeholder = "path"
+    out_dir.allow_empty = false
+    let params: Vec<cli_command_kit.TreeParam> = [
+        move query,
+        switch("list-candidates", "List matching sets as JSON without extracting or downloading"),
+        defaulted("candidate-url", "", "Use this exact selected source URL without searching again"),
+        move out_dir,
+        switch("dry-run", "Preview tracks without downloading audio"),
+        switch("auto-install", "Install missing dependencies without prompting"),
+        switch("no-cache", "Disable discovery and extraction caches"),
+        switch("skip-verify", "Skip downloaded audio quality checks"),
+        switch("skip-metadata", "Skip cover art and metadata tagging"),
+        lettered(defaulted("sources", "youtube,soundcloud", "Comma-separated search sources: youtube,soundcloud,bandcamp"), "s"),
+        lettered(defaulted("llm-provider", "auto", "AI provider ID from ai list, or auto detection"), "p"),
+        lettered(defaulted("llm-model", "", "Override the provider's default model"), "m"),
+        defaulted("progress-target", "", "NDJSON target: stdout, stderr, unix://, tcp:// or fd://"),
+        defaulted("progress-socket", "", "Alias target, used when --progress-target is absent"),
+    ]
+    for i in 0u64..params.len() {
+        params[i].id = "$prefix${params[i].id}"
+    }
+    move params
+}
+
+priv fn root_params() -> Vec<cli_command_kit.TreeParam> {
+    let params = pipeline("", "query-or-url", "DJ set query, tracklist URL, or YouTube URL or video ID")
+    params.push(switch("version", "Print the raw version"))
+    let interactive = switch("interactive", "Choose among matching DJ sets")
+    interactive.short = "i"
+    params.push(move interactive)
+    with_globals(move params, "Print help")
+}
+
+priv fn node(parent: u64, name: str, about: str, move params: Vec<cli_command_kit.TreeParam>) -> cli_command_kit.TreeCommand {
+    cli_command_kit.TreeCommand { name: name.clone(), about: about.clone(), parent, params }
+}
+
+/// A command that runs without a subcommand and still accepts `help` below it.
+priv fn runnable_group(parent: u64, name: str, about: str) -> cli_command_kit.TreeCommand {
+    let command = node(parent, name, about, with_globals([], "Print help"))
+    command.help_command = true
+    command
+}
+
+priv fn aliased(move command: cli_command_kit.TreeCommand, move aliases: Vec<str>) -> cli_command_kit.TreeCommand {
+    command.aliases = move aliases
+    command
+}
+
+priv fn dependency_names() -> Vec<cli_command_kit.TreeParam> {
+    with_globals([cli_command_kit.TreeParam {
+        id: "dependency", value_name: "dependency", kind: "value", multiple: true, allow_empty: true,
+        help: "fetch-track, yt-dlp, or ffmpeg",
+    }], "Print help")
+}
+
+/// The released command tree, in the released display order.
+priv fn interface() -> cli_command_kit.Tree {
+    let commands: Vec<cli_command_kit.TreeCommand> = []
+    commands.push(node(0, PROGRAM, "Discover DJ set tracklists and download numbered playlists", root_params()))
+    commands.push(aliased(node(0, "youtube", "Extract a YouTube comment tracklist",
+        with_globals(pipeline("yt-", "url-or-id", "YouTube video URL or video ID"), "Print help")), ["yt"]))
+    let ai = commands.len()
+    commands.push(aliased(runnable_group(0, "ai", "Inspect AI providers"), ["providers", "models"]))
+    commands.push(aliased(node(ai, "list", "List supported AI providers", with_globals([], "Print help")), ["ls"]))
+    commands.push(aliased(node(ai, "inspect", "Inspect a provider's configuration", with_globals(
+        [cli_command_kit.TreeParam { id: "provider", value_name: "provider", kind: "value", allow_empty: true,
+            help: "Provider ID or name from ai list, such as ollama or openai" }], "Print help")), ["show", "get"]))
+    let deps = commands.len()
+    commands.push(aliased(runnable_group(0, "dependencies", "Manage external executables"), ["deps"]))
+    commands.push(aliased(node(deps, "verify", "Verify required executables and versions", with_globals([], "Print help")), ["check", "status"]))
+    commands.push(aliased(node(deps, "install", "Install named or missing dependencies", dependency_names()), ["add", "get"]))
+    commands.push(aliased(node(deps, "update", "Update named or all dependencies", dependency_names()), ["upgrade"]))
+    let self_group = commands.len()
+    commands.push(runnable_group(0, "self", "Manage this executable"))
+    commands.push(node(self_group, "upgrade", "Replace this executable with the latest release", with_globals([], "Print help")))
+    let skill = commands.len()
+    commands.push(node(0, "skill", "Print instructions or install the agent skill", with_globals([], "Print help")))
+    let install = node(skill, "install", "Install the agent skill in a target directory", with_globals(
+        [cli_command_kit.TreeParam { id: "dir", value_name: "dir", kind: "path", required: true, help: "Parent directory for the installed skill" }],
+        "Print help (see more with '--help')"))
+    install.long_about = "Use Git to download the skill and its companion files. Create the target directory if needed. Fail if it already contains an entry named after the skill."
+    commands.push(move install)
+    commands.push(node(0, "completion", "Generate a shell completion script", with_globals(
+        [cli_command_kit.TreeParam { id: "shell", value_name: "shell", kind: "value", required: true, help: "Shell to generate a completion script for", choices: ["bash", "elvish", "fish", "powershell", "zsh"] }], "Print help")))
+    cli_command_kit.Tree {
+        commands, skill: true, single_use: true,
+        env: [
+            cli_command_kit.TreeEnv { name: "AGENT", description: "1, true or yes selects compact non-interactive output" },
+            cli_command_kit.TreeEnv { name: "FETCH_MIX_DEV", description: "1 or true selects local .tmp caching" },
+            cli_command_kit.TreeEnv { name: "FETCH_MIX_PROGRESS_TARGET", description: "Progress destination when flags are omitted" },
+        ],
+    }
+}

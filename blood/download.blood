@@ -148,48 +148,155 @@ priv fn parse_download(output: str) -> (Artifact, str) {
     (move artifact, move error)
 }
 
-priv fn download_one(executable: str, env: Option<Vec<str>>, directory: str, settings: DownloadOptions, cancel: std.tasks.CancelSource,
-    count: u64, mut entry: ManifestEntry, mut progress: Progress)
+/// What one downloader run reported.
+priv struct ChildResult {
+    result: Option<std.json.Value> = .None
+    source: str = ""
+    error: str = ""
+    /// Diagnostics that were not shown as they arrived.
+    diagnostics: str = ""
+    /// The private directory the downloader writes to, and the output directory it stands for.
+    stage: str = ""
+    directory: str = ""
+}
+
+/// The part of a downloader's diagnostics that says what went wrong.
+priv fn sanitize_stderr(stderr: str) -> str {
+    let raw = stderr.trim()
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        if !line.trim().is_empty() { lines.push(line.trim().clone()) }
+    }
+    if raw.contains("ERROR:") {
+        for line in lines {
+            if line.contains("ERROR:") {
+                let at = line.find("ERROR:") ?? 0
+                return line[at..line.len()].trim().clone()
+            }
+        }
+    }
+    if raw.contains("Traceback (most recent call last):") {
+        let last = raw.clone()
+        for line in lines {
+            if !line.starts_with("File ") && !line.starts_with("Traceback") { last = line.clone() }
+        }
+        return move last
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn value_text(value: std.json.Value, key: str) -> str {
+    let found: Option<std.json.Value> = try std.json.Value.get(value, key)
+    let .Some(member) = found else { return "" }
+    std.json.Value.as_str(member) ?? ""
+}
+
+priv fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = try std.json.Value.get(value, key)
+    found
+}
+
+/// The downloader's result with its path replaced, keeping the member order.
+priv fn with_path(value: std.json.Value, path: str) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let placed = false
+    if value is .Object { keys: names, values: members } {
+        for i in 0u64..names.len() {
+            keys.push(names[i].clone())
+            if names[i] == "path" {
+                placed = true
+                values.push(.Str { value: path.clone() })
+            } else {
+                values.push(members[i].clone())
+            }
+        }
+    }
+    if !placed {
+        keys.push("path")
+        values.push(.Str { value: path.clone() })
+    }
+    .Object { keys: keys.items.clone(), values: values.items.clone() }
+}
+
+priv fn download_one(executable: str, env: Option<Vec<str>>, directory: str, settings: DownloadOptions, ui: Ui,
+    cancel: std.tasks.CancelSource, mut entry: ManifestEntry, track: ProgressTrack, mut progress: Progress) -> std.json.Value
     needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
         std.sys.Stdio, std.tasks.Tasks }
     fails { Cancelled, RunError, std.sys.IoError } {
-    let temp = std.r#test.TempDir.new_in(directory, "fetch-mix-track")?
+    // Temporary directories need an absolute parent, and `--out-dir` may be relative.
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(directory)?, "fetch-mix-track")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let stage = std.sys.Fs.resolve(temp.path())?
     let command = std.sys.command(executable)
     command.env = env.clone()
-    command.args = ["--out-dir", stage.clone(), "--json", "--progress-target", "stdout"]
+    command.args = ["--out-dir", stage.clone()]
     if !settings.sources.is_empty() { command.args.push("--sources"); command.args.push(settings.sources.clone()) }
     if settings.skip_verify { command.args.push("--skip-verify") }
     if settings.skip_metadata { command.args.push("--skip-metadata") }
     if settings.verbose { command.args.push("--verbose") }
+    // Events arrive among the diagnostics, which leaves stdout to the downloader's own report.
+    command.args.push("--progress-target")
+    command.args.push("stderr")
     command.args.push("--")
     command.args.push(if entry.rawString.is_empty() { "${entry.artist} - ${entry.title}" } else { entry.rawString.clone() })
-    let (stdout, stderr, status) = run_downloader(command, cancel, progress_track(entry, count, false), mut progress)?
-    let diagnostics = stderr.trim()
-    if settings.verbose && !diagnostics.is_empty() { std.sys.Stdio.eprintln(diagnostics) }
-    let (artifact, error) = parse_download(stdout)
+    let child = ChildResult { stage: stage.clone(), directory: directory.clone() }
+    let status = run_downloader(command, cancel, settings, ui, track, mut progress, mut child)?
     if !(status is .Code { code: 0 }) {
-        let detail = if !error.is_empty() { error.clone() } else if !diagnostics.is_empty() { diagnostics.clone() } else { "fetch-track failed" }
-        fail RunError { message: detail }
+        let detail = if !child.error.is_empty() { child.error.clone() } else { sanitize_stderr(child.diagnostics) }
+        if detail.is_empty() {
+            let exit = if status is .Code { code } { "exit status: $code" } else { "signal" }
+            detail = "fetch-track $exit"
+        }
+        fail RunError { message: move detail }
     }
-    let name = artifact_name(artifact.path, stage)?
+    let no_keys: Vec<str> = []
+    let no_values: Vec<std.json.Value> = []
+    let result = if child.result is .Some(value) { value.clone() }
+        else { std.json.Value.Object { keys: no_keys.items.clone(), values: no_values.items.clone() } }
+    let name = artifact_name(value_text(result, "path"), stage)?
     let prefix = "${two_digits(entry.index)} - "
     let numbered = if name.starts_with(prefix) { name.clone() } else { "$prefix$name" }
     let from = std.path.OsPath.from_str(std.path.join(stage, name))
     let to = std.path.OsPath.from_str(std.path.join(directory, numbered))
     try { std.sys.Fs.link_os(from, to)? } catch {
-        std.sys.IoError { kind: .Exists, .. } => fail RunError { message: "Numbered artifact already exists: $numbered" },
+        std.sys.IoError { kind: .Exists, .. } => fail RunError { message: "numbered artifact already exists; refusing to overwrite" },
         error => fail error,
     }
     entry.status = "completed"
     entry.error = ""
-    entry.actualFile = move numbered
-    entry.sourceUrl = move artifact.source
-    entry.duration = move artifact.duration_seconds
-    entry.bandwidthHz = move artifact.bandwidth_hz
-    entry.qualityRating = move artifact.bandwidth_rating
-    entry.gainOffsetDb = move artifact.suggested_gain_db
+    entry.actualFile = numbered.clone()
+    entry.sourceUrl = child.source.clone()
+    entry.duration = if member(result, "duration_seconds") is .Some(v) { std.json.Value.as_f64(v) } else { .None }
+    entry.bandwidthHz = if member(result, "bandwidth_hz") is .Some(v) { std.json.Value.as_u64(v) } else { .None }
+    entry.qualityRating = value_text(result, "bandwidth_rating")
+    entry.gainOffsetDb = if member(result, "suggested_gain_db") is .Some(v) { std.json.Value.as_f64(v) } else { .None }
+    with_path(result, std.path.join(directory, numbered))
+}
+
+priv fn describe(entry: ManifestEntry, result: std.json.Value, ui: Ui)
+    needs { std.sys.Env, std.sys.Stdio } fails { RunError } {
+    if !human(ui) { return }
+    if !entry.qualityRating.is_empty() {
+        let offset = entry.gainOffsetDb ?? 0.0
+        let gain = if offset == 0.0 { "" } else {
+            " | Gain Offset: ${if offset > 0.0 { "+" } else { "" }}${std.text.fmt_f64_fixed(offset, 1)} dB"
+        }
+        say(ui, "  - Quality: ${entry.qualityRating} (${(entry.bandwidthHz ?? 0) / 1000} kHz)$gain")?
+    }
+    let title = value_text(result, "title")
+    let album = value_text(result, "album")
+    if !title.is_empty() && !album.is_empty() {
+        say(ui, "  - Metadata: ${quoted(title)} ($album, ${value_text(result, "release_year")})")?
+    }
+    say(ui, "  [OK] Completed: ${entry.actualFile}")?
+}
+
+priv fn track_info(entry: ManifestEntry, count: u64, status: str) -> ProgressTrack {
+    ProgressTrack {
+        index: entry.index, total_tracks: count, artist: entry.artist.clone(), title: entry.title.clone(),
+        status: status.clone(), timestamp: entry.timestamp.clone(),
+    }
 }
 
 priv fn write_playlist(manifest: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -214,43 +321,51 @@ priv fn write_playlist(manifest: Manifest) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.write_atomic(std.path.join(directory, "playlist.m3u"), text)?
 }
 
-priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: DownloadOptions,
-    policy: Provisioning, cancel: std.tasks.CancelSource, mut progress: Progress) -> Manifest
+/// Downloads every track that is not already present. `manifest` receives each track's state,
+/// also when the run fails.
+priv fn acquire(mut manifest: Manifest, settings: DownloadOptions, tools: Vec<cli_deps.Report>, ui: Ui,
+    cancel: std.tasks.CancelSource, mut progress: Progress)
     needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
         std.sys.Stdio, std.tasks.Tasks }
-    fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
-    std.sys.Fs.make_dir_all(directory)?
-    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(directory, ".fetch-mix.lock"))?
-        else { fail RunError { message: "Another fetch-mix process owns this output directory" } }
-    defer std.sys.Fs.Lock.release(move lock)
-    let manifest = load_manifest(directory, title, tracks)?
-    let executable = ""
-    let env: Option<Vec<str>> = .None
-    for entry in manifest.tracks {
-        if !completed_artifact(directory, entry) {
-            let tools = preflight(required_tools(), policy, cancel)?
-            executable = (tools[0].path ?? "").clone()
-            env = managed_child_environment(tools)?
-            break
-        }
-    }
-    write_manifest(mut manifest)?
+    fails { Cancelled, RunError, std.sys.IoError } {
+    let directory = manifest.targetDir.clone()
+    let executable = tools[0].path ?? ""
+    let env = managed_child_environment(tools)?
     let count = manifest.tracks.len()
+    let total = two_digits(count)
+    let hours = has_hours(manifest)
+    say(ui, "\nOutput Directory: ${cli_command_kit.display_message(directory)}")?
+    say(ui, "Starting sequential track downloads via fetch-track CLI...")?
     emit(mut progress, ProgressEvent {
         kind: "phase_start", phase: "download", percent: 10.0, step: .Some(1), total_steps: .Some(count),
+        message: "Starting sequential download of $count tracks for ${quoted(manifest.mixTitle)}",
     })?
+    let completed = 0u64
+    let failed = 0u64
     for i in 0u64..count {
         check_cancel(cancel)?
+        let place = "[${two_digits(i + 1)}/$total]"
+        separator(ui)?
         if completed_artifact(directory, manifest.tracks[i]) {
-            send_track(mut progress, manifest.tracks[i], count, "download", true, true)?
+            completed += 1
+            let file = manifest.tracks[i].actualFile.clone()
+            say(ui, "$place Skipping already downloaded track: $file")?
+            let track = track_info(manifest.tracks[i], count, "skipped")
+            track.actual_file = file.clone()
+            send_track(mut progress, track, "download", "track_complete", 1, "Skipping already downloaded track $place: $file", .None)?
             continue
         }
+        let name = "${manifest.tracks[i].artist} - ${manifest.tracks[i].title}"
+        let at = normalize_timestamp(manifest.tracks[i].timestamp, hours)
+        say(ui, "$place Fetching track: $name${if at.is_empty() { "" } else { " [$at]" }}")?
         manifest.tracks[i].status = "pending"
         manifest.tracks[i].actualFile = ""
         manifest.tracks[i].error = ""
-        send_track(mut progress, manifest.tracks[i], count, "download", false, false)?
+        let begin = track_info(manifest.tracks[i], count, "pending")
+        send_track(mut progress, begin, "download", "track_start", 0, "Fetching track $place: $name", .None)?
+        let report: Option<std.json.Value> = .None
         let failure = try {
-            download_one(executable, env, directory, settings, cancel, count, mut manifest.tracks[i], mut progress)?
+            report = .Some(download_one(executable, env, directory, settings, ui, cancel, mut manifest.tracks[i], begin, mut progress)?)
             ""
         } catch {
             RunError { message } => move message,
@@ -258,6 +373,7 @@ priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: Downloa
             Cancelled {} => fail Cancelled {},
         }
         if !failure.is_empty() {
+            failed += 1
             manifest.tracks[i].status = "failed"
             manifest.tracks[i].actualFile = ""
             manifest.tracks[i].sourceUrl = ""
@@ -265,11 +381,126 @@ priv fn acquire(directory: str, title: str, tracks: Tracklist, settings: Downloa
             manifest.tracks[i].bandwidthHz = .None
             manifest.tracks[i].qualityRating = ""
             manifest.tracks[i].gainOffsetDb = .None
-            manifest.tracks[i].error = move failure
+            manifest.tracks[i].error = failure.clone()
+            if human(ui) {
+                say(ui, "  [ERROR] Failed to download track ${quoted(name)}: $failure")?
+            } else {
+                std.sys.Stdio.eprintln(cli_command_kit.display_message("ERR: failed to download track ${quoted(name)}: $failure"))
+            }
+            write_manifest(mut manifest)?
+            let track = track_info(manifest.tracks[i], count, "failed")
+            track.error = move failure
+            send_track(mut progress, track, "download", "track_complete", 1, "Track failed $place: $name", .None)?
+        } else {
+            completed += 1
+            let result = if report is .Some(value) { value.clone() } else { std.json.Value.Null }
+            describe(manifest.tracks[i], result, ui)?
+            write_manifest(mut manifest)?
+            let file = manifest.tracks[i].actualFile.clone()
+            let track = track_info(manifest.tracks[i], count, "completed")
+            track.actual_file = file.clone()
+            track.duration_seconds = member(result, "duration_seconds")
+            track.bandwidth_hz = member(result, "bandwidth_hz")
+            track.bandwidth_rating = member(result, "bandwidth_rating")
+            track.suggested_gain_db = member(result, "suggested_gain_db")
+            send_track(mut progress, track, "download", "track_complete", 1, "Track completed $place: $file", .Some(move result))?
         }
-        write_manifest(mut manifest)?
-        send_track(mut progress, manifest.tracks[i], count, "download", true, false)?
     }
-    write_playlist(manifest)?
-    move manifest
+    let playlist_error = try {
+        write_playlist(manifest)?
+        say(ui, "  Generated M3U playlist file: ${cli_command_kit.display_message(std.path.join(directory, "playlist.m3u"))}")?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+        RunError { message } => fail RunError { message },
+    }
+    if !playlist_error.is_empty() { say(ui, "  Failed to generate playlist file: $playlist_error")? }
+    let problems: Vec<str> = []
+    if !playlist_error.is_empty() { problems.push("generating playlist: $playlist_error") }
+    if failed > 0 {
+        problems.push("$failed of $count tracks failed to download; rerun the same set to retry failed tracks")
+    }
+    let outcome = std.text.join(problems, "\n")
+    emit(mut progress, ProgressEvent {
+        kind: "complete", phase: "complete", message: "Set download completed: $completed downloaded, $failed failed",
+        error: outcome.clone(), summary: .Some(summarize_progress(manifest, completed, failed)),
+    })?
+    if human(ui) {
+        separator(ui)?
+        say(ui, "Download Process Finished!")?
+        say(ui, "  Downloaded: $completed tracks")?
+        say(ui, "  Failed: $failed tracks")?
+        if failed > 0 { say(ui, "\nFailed Tracks ($failed):")? }
+        for entry in manifest.tracks {
+            if entry.status == "failed" {
+                say(ui, "  - [${two_digits(entry.index)}/$total] ${entry.artist} - ${entry.title} (${entry.error})")?
+            }
+        }
+        separator(ui)?
+    } else {
+        say(ui, "status: ${if outcome.is_empty() { "complete" } else { "error" }}")?
+        say(ui, "downloaded: $completed")?
+        say(ui, "failed: $failed")?
+    }
+    if !outcome.is_empty() { fail RunError { message: move outcome } }
+}
+
+/// Lists what a download would do without writing anything.
+priv fn preview(manifest: Manifest, sources: str, ui: Ui, mut progress: Progress)
+    needs { std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { RunError } {
+    let count = manifest.tracks.len()
+    let hours = has_hours(manifest)
+    emit(mut progress, ProgressEvent {
+        kind: "phase_start", phase: "dry_run", percent: 10.0,
+        message: "Dry run preview for ${quoted(manifest.mixTitle)} ($count tracks)",
+        summary: .Some(summarize_progress(manifest, 0, 0)),
+    })?
+    for entry in manifest.tracks {
+        send_track(mut progress, track_info(entry, count, "planned"), "dry_run", "track_start", 1, "", .None)?
+    }
+    let folder = cli_command_kit.display_message(manifest.targetDir)
+    let playlist = cli_command_kit.display_message(std.path.join(manifest.targetDir, "playlist.m3u"))
+    if human(ui) {
+        say(ui, "")?
+        separator(ui)?
+        say(ui, "DRY RUN PREVIEW - No files will be downloaded")?
+        separator(ui)?
+        say(ui, "Target Directory  : $folder/")?
+        say(ui, "Playlist File     : $playlist")?
+        say(ui, "Total Tracks      : $count")?
+        if !sources.is_empty() { say(ui, "Sources           : $sources")? }
+        say(ui, "\nPlanned Track Downloads:")?
+        for entry in manifest.tracks {
+            say(ui, "  ${position(entry.timestamp, hours)}${numbered_name(entry.index, entry.artist, entry.title)}")?
+        }
+        if !manifest.skipped.is_empty() { say(ui, "\nSkipped / Non-Track Items (${manifest.skipped.len()}):")? }
+        for item in manifest.skipped {
+            let reason = if item.reason.is_empty() { "" } else { " (${item.reason})" }
+            say(ui, "  - ${position(item.timestamp, hours)}${item.rawText}$reason")?
+        }
+        say(ui, "")?
+        separator(ui)?
+        say(ui, "[DRY RUN COMPLETE] Plan verified. No downloads performed.")?
+        separator(ui)?
+    } else {
+        say(ui, "status: dry_run")?
+        say(ui, "target_dir: $folder")?
+        say(ui, "playlist: $playlist")?
+        say(ui, "total_tracks: $count")?
+        for entry in manifest.tracks {
+            let at = normalize_timestamp(entry.timestamp, hours)
+            let stamp = if at.is_empty() { "" } else { "\ttimestamp:$at" }
+            say(ui, "index:${two_digits(entry.index)}\tartist:${entry.artist}\ttitle:${entry.title}$stamp")?
+        }
+        for item in manifest.skipped {
+            let at = normalize_timestamp(item.timestamp, hours)
+            let stamp = if at.is_empty() { "" } else { "\ttimestamp:$at" }
+            say(ui, "skipped:${item.rawText}\treason:${item.reason}$stamp")?
+        }
+    }
+    emit(mut progress, ProgressEvent {
+        kind: "complete", phase: "dry_run", message: "Dry run preview completed",
+        summary: .Some(summarize_progress(manifest, 0, 0)),
+    })?
 }

@@ -189,8 +189,8 @@ exec "$FIXTURE_CURL" "$@"
                     "title": "Video Fixture",
                     "formats": [{"url": "https://example.invalid/private-media"}],
                     "comments": [
-                        {"text": "Track order:\nAda / First\nLin / Second\nJo / Third", "like_count": 2},
-                        {"text": "Ada - One\nLin - Two\nJo - Three"},
+                        {"text": "00:00 Ada - One\n05:23 Lin - Two\n10:42 Jo - Three", "like_count": 2},
+                        {"text": "Ada / First\nLin / Second\nJo / Third"},
                     ],
                 })
                 video.write_text(f"""#!/bin/sh
@@ -229,7 +229,7 @@ def assert_cancelled(cli, args, env, server, signum):
             started = time.monotonic()
             stdout, stderr = process.communicate(timeout=2)
             assert process.returncode == 130, (process.returncode, stdout, stderr)
-            assert json.loads(stdout) == {"status": "error", "error": "Cancelled"}, stdout
+            assert json.loads(stdout) == {"status": "error", "error": "cancelled"}, stdout
             pids = log.read_text().splitlines()[previous:]
             assert pids, "the fixture curl never started"
             for pid in pids:
@@ -327,18 +327,19 @@ def verify(cli):
 
         query = ["--dry-run", "--no-cache", "synthetic fixture"]
         chosen = run(*query, "-i", selection="2\n")
-        assert chosen.stdout.startswith("Second Fixture\n")
-        assert "Choose option (1-2) [1]" in chosen.stderr
-        assert "Selected: Second Fixture" in chosen.stderr
+        assert "Target Directory  : Second Fixture/" in chosen.stdout
+        assert "Choose option (1-2) [1]" in chosen.stdout
+        assert 'Selected: "Second Fixture"' in chosen.stdout
         for selection in ("", "garbage\n", "99\n"):
-            assert run(*query, "-i", selection=selection).stdout.startswith("First Fixture\n")
+            assert "Target Directory  : First Fixture/" in run(*query, "-i", selection=selection).stdout
         agent = run(*query, "-i", selection="2\n", env={"AGENT": "1"})
-        assert "First Fixture" in agent.stdout and agent.stderr == ""
+        assert "result: 1\tFirst Fixture\n" in agent.stdout and "Choose option" not in agent.stdout + agent.stderr
         machine = run(*query, "-i", "--json", selection="2\n")
-        assert json.loads(machine.stdout)["title"] == "First Fixture" and machine.stderr == ""
+        assert json.loads(machine.stdout)["title"] == "Second Fixture"
+        assert 'Selected: "Second Fixture"' in machine.stderr
         streamed = run(*query, "-i", "--progress-target", "stdout", selection="2\n")
         assert json.loads(streamed.stdout.splitlines()[-1])["type"] == "complete"
-        assert "Selected: Second Fixture" in streamed.stderr
+        assert 'Selected: "Second Fixture"' in streamed.stderr
         listed = json.loads(run(*query, "-i", "--list-candidates", env=configured).stdout)
         assert [entry["title"] for entry in listed["candidates"]] == SET_NAMES
         fallback = json.loads(run("--list-candidates", "fallback fixture").stdout)
@@ -388,7 +389,7 @@ def verify(cli):
         for model in ("failure", "malformed", "not-found"):
             result = run(*page, "-p", "custom", "-m", model, env=custom)
             assert json.loads(result.stdout)["tracks"][0]["artist"] == "Ada"
-            assert result.stderr == ""
+            assert "ERR:" not in result.stderr, "a failed model falls back to the local parser quietly"
         assert calls[-1][0] == "/compatible/v1/chat/completions"
         bad_endpoint = {"OPENAI_BASE_URL": "http://127.0.0.1/?fixture=query"}
         attempted = len(calls)
@@ -404,8 +405,16 @@ def verify(cli):
         ai_video = json.loads(run(*youtube, "-m", "comments", env=configured).stdout)
         assert ai_video["title"] == "Video Fixture" and ai_video["tracks"][0]["artist"] == "AI Fixture"
         assert json.loads(calls[-1][2]["messages"][1]["content"])[0]["id"] == "1"
-        local_video = json.loads(run(*youtube, "-m", "unknown-comment", env=configured).stdout)
-        assert [track["title"] for track in local_video["tracks"]] == ["One", "Two", "Three"]
+        offered = json.loads(calls[-1][2]["messages"][1]["content"])
+        assert [comment["like_count"] for comment in offered] == [2], "only timestamped comments are offered"
+        for model, message in (
+            ("not-found", "AI could not identify a valid tracklist in the candidate comments"),
+            ("malformed", "AI response was not the requested tracklist JSON"),
+        ):
+            failed = run(*youtube, "-p", "custom", "-m", model, env=custom, status=1)
+            assert json.loads(failed.stdout) == {"status": "error", "error": message}, failed.stdout
+        unconfigured = run(*youtube, status=1)
+        assert json.loads(unconfigured.stdout)["error"].startswith("no AI provider configured; "), unconfigured.stdout
 
         cached_video = ["youtube", "abc123-De_f", "--dry-run", "--json"]
         cli_cache = {"FETCH_MIX_DEV": "1"}
@@ -449,20 +458,20 @@ def verify(cli):
         bypass = run(*cached_video, "--no-cache", env=cli_cache, status=1)
         assert json.loads(bypass.stdout)["status"] == "error"
         disabled.rename(extractor)
-        assert json.loads(run(*cached_video, "--no-cache", "-m", "unknown-comment",
-                              env=cli_cache | configured).stdout) == local_video
+        assert json.loads(run(*cached_video, "--no-cache", "-m", "comments",
+                              env=cli_cache | configured).stdout) == ai_video
         assert resolved.read_bytes() == original
 
         resolved.unlink()
         raw.write_text("{")
-        assert run(*cached_video, env=cli_cache).stdout == run(*cached_video, "--no-cache").stdout
-        assert not resolved.exists(), "local fallback must leave configured AI eligible to extract"
+        run(*cached_video, env=cli_cache, status=1)
+        assert not resolved.exists(), "a failed extraction must not be cached"
         assert run(*cached_video, "-m", "comments", env=cli_cache | configured).stdout == cold.stdout
 
-        cached_page = ["--json", "--dry-run", "--candidate-url", base + "/page"]
+        cached_page = ["synthetic fixture", "--json", "--dry-run", "--candidate-url", base + "/page"]
         extracted = json.loads(run(*cached_page, env=cli_cache | configured).stdout)
         gets, posts = len(server.gets), len(calls)
-        selected_page = run("abc123-De_f", *cached_page, "--sources", "youtube", env=cli_cache)
+        selected_page = run(*cached_page, "--sources", "youtube", env=cli_cache)
         assert json.loads(selected_page.stdout)["tracks"][0]["artist"] == "Ada"
         reparsed = json.loads(run(*cached_page, env=cli_cache).stdout)
         assert extracted["tracks"][0]["artist"] == "AI Fixture" and reparsed["tracks"][0]["artist"] == "Ada"

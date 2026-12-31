@@ -1,0 +1,136 @@
+namespace fetch_mix_cli
+
+// The released CLI draws this table with comfy-table's dynamic arrangement. These rules are its
+// width allocation and word wrapping for plain ASCII cells.
+
+priv fn split_cell(line: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let current = ""
+    let pending = line.split(" ")
+    pending.reverse()
+    while !pending.is_empty() {
+        let word = try { pending.pop()? } catch { NotFound {} => break }
+        let added = current.len() + word.len() + if current.is_empty() { 0 } else { 1 }
+        if added <= width {
+            if !current.is_empty() { current.push(" ") }
+            current.push(word)
+        } else {
+            let used = current.len() + if current.is_empty() { 0 } else { 1 }
+            let free = if width > used { width - used } else { 0 }
+            if !current.is_empty() && free <= 2 {
+                pending.push(move word)
+                lines.push(current.clone())
+                current = ""
+                continue
+            }
+            if word.len() > width {
+                if !current.is_empty() { current.push(" ") }
+                current.push(word[0..free])
+                pending.push(word[free..word.len()].clone())
+                lines.push(current.clone())
+                current = ""
+                continue
+            }
+            lines.push(current.clone())
+            current = word.clone()
+        }
+        // A line with no room for two more characters is complete.
+        if current.len() + 2 > width {
+            lines.push(current.clone())
+            current = ""
+        }
+    }
+    if !current.is_empty() { lines.push(move current) }
+    move lines
+}
+
+priv fn column_widths_for(rows: Vec<Vec<str>>, columns: u64, available: u64) -> Vec<u64> {
+    let longest = Vec.filled(columns, 0u64)
+    for row in rows {
+        for i in 0u64..columns {
+            if row[i].len() > longest[i] { longest[i] = row[i].len() }
+        }
+    }
+    let widths = Vec.filled(columns, 0u64)
+    let remaining = available
+    let open = columns
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..columns {
+            if widths[i] == 0 && longest[i] <= remaining / open {
+                widths[i] = longest[i]
+                remaining -= longest[i]
+                open -= 1
+                changed = true
+                if open == 0 { return move widths }
+            }
+        }
+    }
+    // A column whose wrapped text leaves three spare cells gives them to the others.
+    changed = true
+    while changed {
+        changed = false
+        for i in 0u64..columns {
+            if widths[i] != 0 { continue }
+            let share = remaining / open
+            let used = 0u64
+            for row in rows {
+                for part in split_cell(row[i], share) {
+                    if part.len() > used { used = part.len() }
+                }
+            }
+            if share >= used + 3 {
+                widths[i] = used
+                remaining -= used
+                open -= 1
+                changed = true
+                if open == 0 { return move widths }
+            }
+        }
+    }
+    let share = remaining / open
+    let extra = remaining - share * open
+    for i in 0u64..columns {
+        if widths[i] != 0 { continue }
+        widths[i] = share + if extra > 0 { 1 } else { 0 }
+        if extra > 0 { extra -= 1 }
+    }
+    move widths
+}
+
+/// A boxed table whose first row is the header, fitted to `width` terminal cells.
+priv fn boxed_table(rows: Vec<Vec<str>>, width: u64) -> str {
+    let columns = rows[0].len()
+    let widths = column_widths_for(rows, columns, width - 3 * columns - 1)
+    let rule = ""
+    let total = 0u64
+    for cells in widths {
+        rule.push("${std.text.repeat("-", cells + 2)}+")
+        total += cells + 3
+    }
+    let edge = "+$rule\n"
+    let between = "|${rule[0..rule.len() - 1]}|\n"
+    let text = edge.clone()
+    for r in 0u64..rows.len() {
+        if r == 1 { text.push("+${std.text.repeat("=", total - 1)}+\n") }
+        if r > 1 { text.push(between) }
+        let cells: Vec<Vec<str>> = []
+        let height = 1u64
+        for i in 0u64..columns {
+            let wrapped = split_cell(rows[r][i], widths[i])
+            if wrapped.len() > height { height = wrapped.len() }
+            cells.push(move wrapped)
+        }
+        for at in 0u64..height {
+            text.push("|")
+            for i in 0u64..columns {
+                let part = cells[i].get_cloned(at) ?? ""
+                text.push(" $part${std.text.repeat(" ", widths[i] - part.len())} |")
+            }
+            text.push("\n")
+        }
+    }
+    text.push(edge)
+    move text
+}
