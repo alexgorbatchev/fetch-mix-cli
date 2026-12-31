@@ -1,12 +1,21 @@
 namespace fetch_mix_cli
 
+/// As many redirects as the released tool follows.
+priv const MAX_REDIRECTS: u64 = 10
+
 priv const MAX_HTTP_METADATA_BYTES: u64 = 2 * 1024 * 1024
 
 // curl includes informational and redirect headers before the final body. Only
 // its final write-out line supplies the redirect count and effective URL.
 priv fn page_response(raw: [u8], exit: std.sys.Exit, requested: str, error: str) -> str
     fails { RunError, std.Malformed } {
-    if !(exit is .Code { code: 0 } | .Code { code: 22 }) {
+    if exit is .Code { code: 18 } {
+        fail RunError { message: "error decoding response body for url ($requested)" }
+    }
+    if exit is .Code { code: 6 | 7 | 28 | 35 | 52 | 55 | 56 | 60 } {
+        fail RunError { message: "error sending request for url ($requested)" }
+    }
+    if !(exit is .Code { code: 0 } | .Code { code: 22 } | .Code { code: 47 }) {
         fail RunError { message: error.clone() }
     }
     let trailer = raw.len
@@ -17,8 +26,11 @@ priv fn page_response(raw: [u8], exit: std.sys.Exit, requested: str, error: str)
     let redirects = std.num.parse_u64(fields[0..redirect_end]) ?? fail RunError { message: error.clone() }
     let status_start = redirect_end + 1
     let url_start = status_start + 4
-    if url_start >= fields.len() || fields[url_start - 1..url_start] != " " || redirects > 5 {
+    if url_start >= fields.len() || fields[url_start - 1..url_start] != " " || redirects > MAX_REDIRECTS {
         fail RunError { message: error.clone() }
+    }
+    if exit is .Code { code: 47 } {
+        fail RunError { message: "error following redirect for url (${fields[url_start..fields.len()]})" }
     }
     let status = std.num.parse_u64(fields[status_start..url_start - 1]) ?? fail RunError { message: error.clone() }
     let end = trailer - 1

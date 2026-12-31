@@ -21,8 +21,9 @@ Package {
         },
         Dep {
             name: "cli_deps"
-            source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "6270b8e7bbba5d5b724229c36829f9bff1c90d17" }
+            source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "e70ff05ccf31c7764e9010202f965f18d025cbed" }
             caps: [.Env, .Fs, .Process]
+            allow_ffi: true
         }
     ]
 }

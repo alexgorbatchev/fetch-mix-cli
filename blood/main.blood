@@ -277,7 +277,7 @@ priv fn failed(mode: cli_command_kit.Mode, message: str) -> cli_command_kit.Resp
 }
 
 priv fn maintenance(args: Args, mode: cli_command_kit.Mode) -> (str, u8)
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cli_deps.SelfSys } {
     let group = if args.parent.is_empty() { args.command.clone() } else { args.parent.clone() }
     let json = flag(args, "json")
     match group {
@@ -314,7 +314,7 @@ priv fn maintenance(args: Args, mode: cli_command_kit.Mode) -> (str, u8)
 priv fn domain(args: Args, mode: cli_command_kit.Mode) -> u8
     needs {
         std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cli_deps.SelfSys
     } {
     if args.command is "ai" | "dependencies" | "self" || args.parent is "ai" | "dependencies" | "self" {
         let (output, code) = maintenance(args, mode)
@@ -407,7 +407,7 @@ priv fn report_error(args: Args, mode: cli_command_kit.Mode, message: str) -> u8
 priv struct ErrorResult { status: str = "error", error: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, cli_event_stream.DescriptorSys } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, cli_event_stream.DescriptorSys, cli_deps.SelfSys } {
         entry()
     }
 }
@@ -458,7 +458,7 @@ priv fn install_skill(directory: str, mode: cli_command_kit.Mode) -> cli_command
 priv fn entry() -> u8
     needs {
         std.os.Libc, cli_event_stream.DescriptorSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+        std.sys.Dns, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cli_deps.SelfSys
     } {
     let mode = cli_command_kit.mode_from_env()
     let tree = interface()

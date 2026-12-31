@@ -157,7 +157,7 @@ priv fn cached_video_tracks(cache: str, name: str, id: str) -> Option<CachedVide
 priv fn read_video_info(id: str, cache: str, policy: Provisioning, cancel: std.tasks.CancelSource) -> VideoInfo
     needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed } {
-    let name = raw_cache_name("youtube:$id")
+    let name = "yt_cache_$id.json"
     let cached: Option<VideoInfo> = try std.json.decode(cached_text(cache, name))
     if cached is .Some(info) && !info.comments.is_empty() { return move info }
 

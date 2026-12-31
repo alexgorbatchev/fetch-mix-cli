@@ -192,7 +192,7 @@ def verify_default(cli, root, endpoint, tone):
         assert all(not record["installed"] and not record["satisfied"] for record in result["dependencies"]), result
     assert not (root / "package.log").exists() and not (root / "data").exists()
     unavailable = machine(cli, env, "self", "upgrade", code=1)
-    assert unavailable["status"] == "error" and "Blood release channel" in unavailable["error"], unavailable
+    assert unavailable["error"] == "could not resolve latest release for fixture/wrong-runtime", unavailable
 
 
 def verify_consent(cli, root, endpoint, tone):
@@ -300,19 +300,13 @@ def interrupt_dependency(cli, env, signum, *args, package=False):
                 group = os.getpgid(leader)
                 isolated = group == leader == os.getpgid(descendant)
             process.send_signal(signum)
-            if package:
-                # The admitted transaction must stay alive until it finishes.
-                time.sleep(0.2)
-                assert process.poll() is None, args
-                (root / "finish-package").touch()
             try:
                 stdout, stderr = process.communicate(timeout=2)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"{args}: CLI still waiting after parent-only {signum.name}") from None
             assert process.returncode == 130, (args, stdout, stderr)
             result = json.loads(stdout)
-            assert result["status"] == "error" and result["error"] == "cancelled", result
-            assert not result.get("changed") and not result.get("dependencies"), result
+            assert result == {"status": "error", "error": "cancelled"}, result
             if not package:
                 assert isolated, (args, group, children)
             for pid in children:
@@ -397,10 +391,16 @@ def verify_package_cancellation(cli, root, endpoint, tone):
     executable(manager, f"""#!{sys.executable}
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
 root = Path(os.environ["FIXTURE_ROOT"])
+def interrupted(signum, frame):
+    (root / "interrupted").touch()
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, interrupted)
 ready = root / "operation.tmp"
 ready.write_text(str(os.getpid()))
 ready.rename(root / "operation.pid")
@@ -416,8 +416,9 @@ echo probe >> "$FIXTURE_ROOT/unexpected"
 echo 'ffmpeg version 7.0'
 """)
     interrupt_dependency(cli, env, signal.SIGTERM, "deps", "install", "ffmpeg", "fetch-track", package=True)
-    assert (root / "bin/ffmpeg").is_file(), "admitted package transaction did not finish"
-    assert len((root / "package.log").read_text().splitlines()) == 1
+    # As released: cancelling interrupts a running package manager.
+    assert (root / "interrupted").exists() and not (root / "bin/ffmpeg").exists()
+    assert not (root / "package.log").exists()
     assert not (root / "unexpected").exists(), "package install was followed by another probe"
     assert not (root / "data").exists() and not (root / "blocked.log").exists()
 

@@ -43,7 +43,7 @@ priv fn get_page(input: str, cancel: std.tasks.CancelSource) -> str
     let url = http_url(input)?
     let command = std.sys.command("curl")
     command.args = [
-        "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
+        "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "10",
         "--proto", "=http,https", "--proto-redir", "=http,https", "--globoff",
         "--max-time", "20", "--compressed", "--include", "--suppress-connect-headers",
         "--write-out", "\n%{num_redirects} %{response_code} %{url_effective}", "--", url.href(),
@@ -170,7 +170,8 @@ priv fn discover(input: str, candidate: str, cancel: std.tasks.CancelSource) -> 
     move mirrors
 }
 
-priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSource) -> str
+/// The page's text, and whether it is raw wikitext that both builds read alike.
+priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSource) -> (str, bool)
     needs { std.sys.Process, std.sys.Clock } fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     let url = http_url(candidate.url)?
     let content = ""
@@ -188,9 +189,9 @@ priv fn fetch_tracklist_text(candidate: Candidate, cancel: std.tasks.CancelSourc
         content = raw ?? ""
     }
     if content.trim().is_empty() || std.text.lower(content.trim()).starts_with("<!doctype") {
-        content = html_to_tracklist(get_page(candidate.url, cancel)?)?
+        return (html_to_tracklist(get_page(candidate.url, cancel)?)?, false)
     }
-    move content
+    (move content, true)
 }
 
 @derive(std.Json)
@@ -212,14 +213,18 @@ priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { Cancelled, RunError, std.sys.IoError, std.Malformed, regex.Refused } {
     check_cancel(cancel)?
+    let shared = scrape_cache_name(candidate.url)
     let key = raw_cache_name("page:${candidate.url}")
-    let content = cached_text(cache, key)
+    let record: Option<CachedMarkdown> = try std.json.decode(cached_text(cache, shared))
+    let content = if record is .Some(found) { found.markdown.clone() } else { "" }
+    if content.is_empty() { content = cached_text(cache, key) }
     if !content.is_empty() {
         let list = page_tracks(candidate, content, config, cancel)?
         check_cancel(cancel)?
         if !list.tracks.is_empty() { return move list }
     }
-    content = fetch_tracklist_text(candidate, cancel)?
+    let (fetched, wikitext) = fetch_tracklist_text(candidate, cancel)?
+    content = move fetched
     let list = page_tracks(candidate, content, config, cancel)?
     check_cancel(cancel)?
     if list.tracks.is_empty() {
@@ -228,6 +233,11 @@ priv fn read_tracklist(candidate: Candidate, cache: str, config: Option<AiConfig
         }
         fail RunError { message: "could not extract any tracks from the tracklist page$reason" }
     }
-    let _ = store_text(cache, key, content)
+    if wikitext {
+        let kept = CachedMarkdown { url: candidate.url.clone(), markdown: move content }
+        let _ = store_text(cache, shared, std.json.encode(kept))
+    } else {
+        let _ = store_text(cache, key, content)
+    }
     move list
 }

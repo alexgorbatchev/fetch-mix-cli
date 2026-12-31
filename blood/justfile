@@ -20,6 +20,7 @@ smoke: build
     tests/cli-smoke.sh ./bin/fetch-mix
     python3 tests/workflows.py ./bin/fetch-mix
     python3 tests/provision.py ./bin/fetch-mix
+    python3 tests/release-parity.py ./bin/fetch-mix ${FETCH_MIX_RUST_CLI:+"$FETCH_MIX_RUST_CLI"}
     if [ -n "${FETCH_MIX_RUST_CLI:-}" ]; then \
         python3 tests/argv.py "$FETCH_MIX_RUST_CLI" ./bin/fetch-mix tests/argv_spec.py && \
         python3 tests/pipeline-parity.py "$FETCH_MIX_RUST_CLI" ./bin/fetch-mix; \

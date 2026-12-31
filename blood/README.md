@@ -73,15 +73,19 @@ Model support for structured output varies.
 
 ## Differences from the Rust CLI
 
-- `self upgrade` reports that there is no Blood release channel.
-- Interactive selection is a numbered prompt rather than an arrow-key menu.
-- Release downloads and web requests use `curl`, so network failures are worded
-  differently and installing missing tools needs it.
-- Each track is downloaded into a private staging directory before it is
-  published, and the claim on an output directory is recorded under the cache
-  directory.
+- Release downloads and web requests use `curl`, so installing missing tools
+  needs it.
+- A tracklist page larger than 8 MiB is refused.
+- Each track is downloaded into a private staging directory and linked into the
+  output directory without overwriting, and the claim on an output directory is
+  recorded under the cache directory.
 - Queries naming a non-HTTP address or carrying credentials are refused.
-- Cached discovery results are stored separately from the Rust CLI's cache.
+- Comment data, extracted YouTube tracklists and raw tracklist wikitext share the
+  Rust CLI's cache. Pages converted from HTML are cached separately, because the
+  two builds convert them differently.
+- `self upgrade` does not work on Windows. The repository publishes Rust
+  releases, so upgrading a Blood build from the default source installs the Rust
+  program.
 
 ## Testing
 

@@ -68,6 +68,12 @@ priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, canc
         cli_deps.Error.Cancelled => fail Cancelled {},
         Cancelled {} => fail Cancelled {},
         RunError { message } => move message,
+        cli_deps.Error.CommandFailed { program, status, stderr } => if dep.name == "ffmpeg" {
+            let manager = try { std.path.file_name(program)? } catch { std.NotFound {} => program.clone() }
+            "command $manager failed ($status): $stderr"
+        } else {
+            "error sending request for url (${download_address(dep.name)})"
+        },
         cli_deps.Error.UnsupportedPlatform => "no supported package manager for \"ffmpeg\"",
         cli_deps.Error.Missing { name } => if dep.name == "ffmpeg" { "no supported package manager for \"ffmpeg\"" }
             else { "$name is required to download releases" },
@@ -76,6 +82,13 @@ priv fn change_tool(dep: cli_deps.Dependency, directory: str, update: bool, canc
     }
     check_cancel(cancel)?
     if !problem.is_empty() { fail RunError { message: "${dep.name}: $problem" } }
+}
+
+/// The address the released tool names when a download cannot start.
+priv fn download_address(name: str) -> str {
+    if name != "yt-dlp" { return "https://github.com/alexgorbatchev/fetch-track-cli/releases/latest" }
+    let asset = if std.os.macos() { "yt-dlp_macos.zip" } else { "yt-dlp_linux.zip" }
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/$asset"
 }
 
 @derive(Copy)
@@ -277,7 +290,9 @@ priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cl
     if !result.error.is_empty() { result.status = "error" }
     let output = ""
     if machine {
-        output = "${std.json.encode(result)}\n"
+        // As released: a cancelled command reports no dependency record.
+        output = if cancelled { "${std.json.encode(ErrorResult { error: result.error.clone() })}\n" }
+            else { "${std.json.encode(result)}\n" }
     } else if !changing {
         for record in result.dependencies {
             let version = if record.detected.is_empty() { "unknown" } else { record.detected.clone() }
@@ -313,11 +328,78 @@ priv fn dependency_command(action: str, names: Vec<str>, machine: bool, mode: cl
 }
 
 @derive(std.Json)
-priv struct UpgradeOutcome { status: str = "error", version: str, error: str }
+priv struct UpgradeOutcome {
+    status: str
+    version: str
+    @std.Json(omit_empty)
+    error: str = ""
+}
 
-priv fn self_upgrade(machine: bool, mode: cli_command_kit.Mode) -> (str, u8) needs { std.sys.Stdio } {
-    let message = "Self-update is unavailable in this build without a Blood release channel."
-    if machine { return ("${std.json.encode(UpgradeOutcome { version: VERSION, error: move message })}\n", 1) }
-    let _ = std.sys.Stdio.write_err_bytes_no_sigpipe(cli_command_kit.failure(mode, message).text) ?? ()
-    ("", 1)
+/// The release source: GitHub, or the one the three variables name together.
+priv fn self_channel() -> cli_deps.SelfChannel needs { std.sys.Env } fails { RunError } {
+    let base = (std.sys.Env.var("FETCH_MIX_RUST_RELEASE_BASE_URL") ?? "").trim().clone()
+    let owner = (std.sys.Env.var("FETCH_MIX_RUST_RELEASE_OWNER") ?? "").trim().clone()
+    let repo = (std.sys.Env.var("FETCH_MIX_RUST_RELEASE_REPO") ?? "").trim().clone()
+    if base.is_empty() && owner.is_empty() && repo.is_empty() {
+        return cli_deps.SelfChannel { owner: "alexgorbatchev", repository: "fetch-mix-cli" }
+    }
+    if base.is_empty() || owner.is_empty() || repo.is_empty() {
+        fail RunError { message: "FETCH_MIX_RUST_RELEASE_BASE_URL, OWNER and REPO must all be configured" }
+    }
+    cli_deps.SelfChannel { owner: move owner, repository: move repo, base: move base }
+}
+
+priv fn update_executable(channel: cli_deps.SelfChannel) -> cli_deps.SelfOutcome
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cli_deps.SelfSys }
+    fails { Cancelled, RunError } {
+    try {
+        with_cancellation() { cancel =>
+            let program = cli_deps.running_executable()?
+            cli_deps.self_update(channel, VERSION, program, .Some(cancel))?
+        }?
+    } catch {
+        cli_deps.SelfError.Cancelled => fail Cancelled {},
+        std.sys.IoError { kind, path } => fail RunError { message: "$path: ${kind.message()}" },
+        err => fail RunError { message: cli_deps.self_error_message(err, channel) },
+    }
+}
+
+priv fn self_upgrade(machine: bool, mode: cli_command_kit.Mode) -> (str, u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, cli_deps.SelfSys } {
+    let agent = mode == .Agent
+    if !agent && !machine {
+        let line = "Checking for a newer fetch-mix release (current version: $VERSION)...\n"
+        try { std.sys.Stdio.write_out_no_sigpipe(line)? } catch { std.sys.IoError { .. } => return ("", 1) }
+    }
+    let status = "error"
+    let version = VERSION.clone()
+    let message = ""
+    let code = 0u8
+    try {
+        let channel = self_channel()?
+        match update_executable(channel)? {
+            .Current => { status = "current" },
+            .Installed { version: latest } => { status = "ok"; version = latest.clone() },
+        }
+    } catch {
+        Cancelled {} => { message = "cancelled"; code = 130 },
+        RunError { message: problem } => { message = move problem; code = 1 },
+    }
+    let output = if machine {
+        "${std.json.encode(UpgradeOutcome { status: status.clone(), version: version.clone(), error: message.clone() })}\n"
+    } else if code != 0 {
+        ""
+    } else if status == "current" {
+        if agent { "status: current\nversion: $version\n" } else { "fetch-mix is already up to date ($version).\n" }
+    } else if agent {
+        "OK: upgraded fetch-mix to $version\n"
+    } else {
+        "[OK] Upgraded fetch-mix to version $version.\n"
+    }
+    if code != 0 {
+        try { std.sys.Stdio.write_err_bytes_no_sigpipe(failed(mode, message).text)? } catch {
+            std.sys.IoError { .. } => return (move output, code),
+        }
+    }
+    (move output, code)
 }

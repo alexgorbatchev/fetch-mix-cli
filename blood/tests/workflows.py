@@ -256,7 +256,7 @@ def verify_cancellation(cli):
     with fixture_environment() as (base, clean_env, server):
         home = Path(clean_env["HOME"])
         output = home / "planned"
-        cache = home / ".tmp" / "fetch-mix-blood"
+        cache = home / ".tmp"
         env = clean_env | {"FETCH_MIX_DEV": "1"}
         hosted = env | {"LITELLM_BASE_URL": base, "LITELLM_KEY": FIXTURE_KEY}
         args = ["--json", "--dry-run", "--out-dir", str(output)]
@@ -294,7 +294,7 @@ def verify_cancellation(cli):
                              hosted, server, signum)
             assert [entry[0] for entry in server.calls[calls:]] == ["/v1/chat/completions"]
             assert not output.exists()
-            assert sorted(entry.suffix for entry in cache.iterdir()) == [".txt"], "only completed comments are cached"
+            assert [entry.name[:9] for entry in cache.iterdir()] == ["yt_cache_"], "only completed comments are cached"
             for entry in cache.iterdir():
                 entry.unlink()
             cache.rmdir()
@@ -360,9 +360,11 @@ def verify(cli):
         redacted = base + "/redirect-with-credentials"
         failure = run(*page_args, redacted, status=1)
         assert json.loads(failure.stdout)["error"] == f"HTTP status client error (404 Not Found) for url ({redacted})"
-        for path in ("/redirect/5", "/oversized"):
-            failure = run(*page_args, base + path, status=1)
-            assert json.loads(failure.stdout)["error"] == "Could not read the tracklist page within the request limits"
+        assert json.loads(run(*page_args, base + "/redirect/9").stdout)["status"] == "preview"
+        failure = run(*page_args, base + "/redirect/10", status=1)
+        assert json.loads(failure.stdout)["error"] == f"error following redirect for url ({base}/redirect/0)"
+        failure = run(*page_args, base + "/oversized", status=1)
+        assert json.loads(failure.stdout)["error"] == "Could not read the tracklist page within the request limits"
         assert not calls
 
         page = ["--json", "--dry-run", "--no-cache", base + "/page"]
@@ -419,7 +421,7 @@ def verify(cli):
         cached_video = ["youtube", "abc123-De_f", "--dry-run", "--json"]
         cli_cache = {"FETCH_MIX_DEV": "1"}
         home = Path(clean_env["HOME"])
-        cache = home / ".tmp" / "fetch-mix-blood"
+        cache = home / ".tmp"
         extractor = home / "yt-dlp"
         disabled = extractor.with_suffix(".disabled")
         assert json.loads(run(*cached_video, "--no-cache", "-m", "comments",
@@ -441,7 +443,7 @@ def verify(cli):
         assert alias["source_url"] == "https://youtu.be/abc123-De_f?t=10"
 
         resolved = cache / "yt_tracks_abc123-De_f.json"
-        raw, = cache.glob("*.txt")
+        raw = cache / "yt_cache_abc123-De_f.json"
         assert "formats" not in raw.read_text()
         assert FIXTURE_KEY not in resolved.read_text() and base not in resolved.read_text()
         original = resolved.read_bytes()

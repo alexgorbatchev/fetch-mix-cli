@@ -12,10 +12,11 @@ Lock {
       name: "cli_deps"
       url: "https://github.com/alexgorbatchev/cli-deps-blood.git"
       version: "0.1.0"
-      commit: "6270b8e7bbba5d5b724229c36829f9bff1c90d17"
-      hash: "blake3:3421bbadef4dec8fe3ea0fc9658fde0d74dd0d3ce3e57bee938dc786ffacdf17"
+      commit: "e70ff05ccf31c7764e9010202f965f18d025cbed"
+      hash: "blake3:535340aa95bbbd157cd40b81eccba2cf34d82e98add65213a31f634fb2480d55"
       deps: ["tar", "zip"]
       caps: [.Env, .Fs, .Process]
+      allow_ffi: true
     }
     LockedDep {
       name: "cli_event_stream"

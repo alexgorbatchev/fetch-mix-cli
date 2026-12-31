@@ -5,7 +5,7 @@ priv fn cache_directory(disabled: bool) -> str needs { std.sys.Env, std.sys.Fs }
     let dev = std.text.lower((std.sys.Env.var("FETCH_MIX_DEV") ?? "").trim())
     let metadata: Option<std.sys.Stat> = try std.sys.Fs.stat(".tmp")
     let local = metadata is .Some(info) && info.kind == .Dir
-    if dev == "1" || dev == "true" || local { return ".tmp/fetch-mix-blood" }
+    if dev == "1" || dev == "true" || local { return ".tmp" }
     let home = std.sys.Env.var("HOME") ?? ""
     let base = match std.os.target() {
         .MacOs => if home.is_empty() { "" } else { std.path.join(home, "Library/Caches") },
@@ -13,9 +13,22 @@ priv fn cache_directory(disabled: bool) -> str needs { std.sys.Env, std.sys.Fs }
         _ => std.sys.Env.var_non_empty("XDG_CACHE_HOME")
             ?? if home.is_empty() { "" } else { std.path.join(home, ".cache") },
     }
-    if base.is_empty() { ".tmp/fetch-mix-blood" } else { std.path.join(base, "fetch-mix-blood") }
+    if base.is_empty() { ".tmp" } else { std.path.join(base, "fetch-mix") }
 }
 
+/// The released tool's record of a page's raw wikitext, `scrape_<hash>.json`.
+@derive(std.Json)
+priv struct CachedMarkdown {
+    url: str
+    markdown: str
+}
+
+priv fn scrape_cache_name(url: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(url).view_of())
+    "scrape_${std.enc.hex_str(digest)[0..16]}.json"
+}
+
+/// A cache of pages converted here, whose markdown differs from the released converter's.
 priv fn raw_cache_name(key: str) -> str {
     "${std.enc.hex_32(std.hash.blake3(key))}.txt"
 }
