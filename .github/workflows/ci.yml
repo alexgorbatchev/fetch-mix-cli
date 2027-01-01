@@ -21,37 +21,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt, llvm-tools-preview
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+          printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - uses: extractions/setup-just@v4
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
+      - name: Install smoke-test dependencies
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg jq
+          else
+            brew install ffmpeg jq
+          fi
 
       - name: Check
-        run: just check
-
-  windows:
-    name: lint (windows-latest)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          just setup
+          just check

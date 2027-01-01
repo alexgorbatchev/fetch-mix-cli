@@ -1,7 +1,9 @@
-/target/
+/.blood/
 /bin/
+/fetch_mix_cli
 /.tmp/
 /.workspaces/
+__pycache__/
 .env
 .env.*
 !.env.example

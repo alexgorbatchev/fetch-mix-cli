@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-update and the discovery cache, for the Blood build and, when named, the released one.
+"""Self-update and the discovery cache for the Blood build; naming several binaries compares them.
 
 Updates run against a loopback release stub and replace only throwaway copies of
 a binary. Cache records are read with no network access.
@@ -106,7 +106,7 @@ def check_updates(root, binaries):
 
 
 def check_shared_cache(root, binaries):
-    """Both builds answer from the released tool's records, with every tool unable to connect."""
+    """Each build answers from the shared records, with every tool unable to connect."""
     home = Path(tempfile.mkdtemp(dir=root))
     records = home / ".tmp"
     records.mkdir()

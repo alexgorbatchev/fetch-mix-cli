@@ -22,82 +22,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             os: linux
             arch: amd64
-            suffix: ''
-          - runner: ubuntu-22.04-arm
-            os: linux
-            arch: arm64
-            suffix: ''
-          - runner: macos-15-intel
-            os: darwin
-            arch: amd64
-            suffix: ''
           - runner: macos-15
             os: darwin
             arch: arm64
-            suffix: ''
-          - runner: windows-2025
-            os: windows
-            arch: amd64
-            suffix: '.exe'
-          - runner: windows-11-arm
-            os: windows
-            arch: arm64
-            suffix: '.exe'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
       run:
         shell: bash
     env:
-      RUSTUP_TOOLCHAIN: '1.100.0'
       BIN: fetch-mix
       NAME: fetch-mix
       ASSET_OS: ${{ matrix.os }}
       ASSET_ARCH: ${{ matrix.arch }}
-      SUFFIX: ${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Set up Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build optimized binary
-        env:
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
-          CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --locked --release --bin "$BIN"
-      - name: Smoke test and package
+      - name: Install Blood 0.0.28
         run: |
-          executable="$BIN$SUFFIX"
-          version="$("./target/release/$executable" --version | tr -d '\r')"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+          printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: extractions/setup-just@v4
+      - name: Build, verify and package
+        run: |
+          just setup
+          just build
+          version="$(./bin/"$BIN" --version | tr -d '\r')"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             printf 'Tag %s does not match binary version %s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
           mkdir -p package dist
-          cp "target/release/$executable" package/
+          cp "bin/$BIN" package/
           cp LICENSE README.md package/
-          package_files=("$executable" LICENSE README.md)
-          if [[ "$ASSET_OS" == windows ]]; then
-            extension=zip
-            archive="dist/${NAME}_${version}_${ASSET_OS}_${ASSET_ARCH}.$extension"
-            (cd package && python -c '
-          import sys
-          from zipfile import ZipFile, ZIP_DEFLATED
-          with ZipFile(sys.argv[1], "w", ZIP_DEFLATED) as output:
-              for path in sys.argv[2:]:
-                  output.write(path)
-          ' "../$archive" "${package_files[@]}")
-          else
-            extension=tar.gz
-            archive="dist/${NAME}_${version}_${ASSET_OS}_${ASSET_ARCH}.$extension"
-            (cd package && tar -czf "../$archive" "${package_files[@]}")
-          fi
+          archive="dist/${NAME}_${version}_${ASSET_OS}_${ASSET_ARCH}.tar.gz"
+          (cd package && tar -czf "../$archive" "$BIN" LICENSE README.md)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.os }}-${{ matrix.arch }}
@@ -107,7 +70,7 @@ jobs:
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: package
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -127,8 +90,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          archives=(*.tar.gz *.zip)
-          test "${#archives[@]}" -eq 6
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 2
           sha256sum "${archives[@]}" > checksums.txt
           git for-each-ref --format='%(contents)' "refs/tags/$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
           test -s "$RUNNER_TEMP/release-notes.md"

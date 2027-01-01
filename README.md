@@ -1,6 +1,6 @@
 Discover a DJ set's tracklist and turn it into a numbered, resumable audio playlist.
 
-See the [Blood port README](blood/README.md) for its build, supported workflows, and cache behavior.
+`fetch-mix` is written in [Blood](https://github.com/anomalyco/blood). It finds a set's tracklist, previews or downloads its tracks, and writes a numbered playlist with a resume manifest. Commands, flags, help, output, exit codes, events, and written files are stable for scripting and for the [usage skill](skills/fetch-mix/SKILL.md).
 
 # What It Does
 
@@ -20,15 +20,15 @@ See the [Blood port README](blood/README.md) for its build, supported workflows,
 # How it Really Works
 
 - Web discovery queries MixesDB and mirror sites; direct URLs read the supplied page. Optional AI extraction sends page content or YouTube comments to the configured provider, whose usage may incur charges. When AI fails on a page, the local parser reads it; YouTube comments require AI.
-- Every track runs as a separate `fetch-track` process with streamed progress, paced by a random 1.0-2.5 second delay. On Unix each child runs in its own process group: cancellation sends it SIGTERM and sends SIGKILL only to members still running after 10 seconds, longer than fetch-track waits for its own tools, so tools such as yt-dlp can remove their temporary files. YouTube comment extraction gives yt-dlp 5 seconds. A second Ctrl-C or SIGTERM kills the running groups at once and exits. On Windows, children belong to a job that ends with fetch-mix.
-- Atomic JSON manifests record complete track identity, file names, quality metrics, and failures; changed tracklists require another directory, and unreadable manifests are kept as they are.
-- Cached page and extraction results live in an existing `.tmp/` or the platform cache directory. Repeat runs reuse complete artifacts and retry failed tracks; `--no-cache` disables Mix caches.
+- Every track runs as a separate `fetch-track` process with streamed progress, paced by a random 1.0-2.5 second delay. Each child runs in its own process group: cancellation sends it SIGTERM and sends SIGKILL only to members still running after 10 seconds, longer than fetch-track waits for its own tools, so tools such as yt-dlp can remove their temporary files. YouTube comment extraction gives yt-dlp 5 seconds. A second Ctrl-C or SIGTERM kills the running groups at once and exits.
+- Each track is staged in a private directory before it is published under its numbered name, so an unfinished download never overwrites a real file. Atomic JSON manifests record complete track identity, file names, quality metrics, and failures; changed tracklists require another directory, and unreadable manifests are kept as they are.
+- Cached page and extraction results are atomic JSON files in an existing `.tmp/` (or when `FETCH_MIX_DEV` is enabled) or the platform cache directory. Repeat runs reuse complete artifacts and retry failed tracks; `--no-cache` disables Mix caches.
 - Failed tracks do not stop the rest. Any failed download or playlist write makes the command exit 1 after the remaining tracks. Success exits 0 and cancellation exits 130.
 - Text output displays home paths as `~`; JSON results and progress events carry openable paths.
 
 # Installation
 
-Download the archive for your platform from [GitHub Releases](https://github.com/alexgorbatchev/fetch-mix-cli/releases) and put the `fetch-mix` executable on `PATH`. Releases cover Linux, macOS, and Windows on amd64 and arm64. Contributor build instructions are in [AGENTS.md](AGENTS.md).
+Download the archive for your platform from [GitHub Releases](https://github.com/alexgorbatchev/fetch-mix-cli/releases) and put the `fetch-mix` executable on `PATH`. Releases cover macOS on arm64 and Linux on x86_64.
 
 At runtime use `fetch-track` 1.4.0+, yt-dlp 2024.08.01+, and ffmpeg 4.4+. The track downloader additionally needs ffprobe 4.4+. YouTube comment extraction invokes yt-dlp with Node as its JavaScript runtime.
 
@@ -91,9 +91,21 @@ status: Not Detected (default: http://localhost:11434)
 
 The [usage skill](skills/fetch-mix/SKILL.md) covers commands, aliases, JSON results, side effects, and environment precedence; [progress](skills/fetch-mix/references/progress.md) covers the event stream. `fetch-mix skill` prints the installation pointer. `--no-cache` leaves the separate downloader's cache policy unchanged.
 
-# Go Implementation
+# Building from source
 
-Versions up to 2.1.5 were written in Go. The last Go revision is on the `go-legacy` branch. Manifests, caches, and JSON results are compatible. A directory that a Go version started resumes only when both versions read the same tracks: this version also reads positions and names that the Go parser left out or kept list markers in, and refuses the directory when they differ.
+`fetch-mix` targets Blood 0.0.28 and needs Clang 16 or newer to compile.
+
+```sh
+just setup   # lock the pinned dependencies
+just build   # bin/fetch-mix
+just check   # typecheck, lint, unit tests, and smoke tests
+```
+
+`bin/fetch-mix` is the development binary; `just run <args>` builds and runs it. Smoke tests require Python 3, jq, and FFmpeg.
+
+# Compatibility
+
+Versions up to 2.1.5 were written in Go; the last Go revision is on the `go-legacy` branch. Manifests, caches, and JSON results are compatible across versions. A directory that an older version started resumes only when both versions read the same tracks.
 
 # License
 

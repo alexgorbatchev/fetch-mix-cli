@@ -1,2 +1,4 @@
 [clean]
-	path = target/
+	path = bin/
+	path = fetch_mix_cli
+	path = .blood/

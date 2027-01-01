@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-14 08:47
-last_modified: 2026-12-16 05:38
+last_modified: 2026-12-31 00:00
 status: current
 ---
 
@@ -14,9 +14,8 @@ Mix verifies fetch-track >=1.4.0, yt-dlp >=2024.08.01, and ffmpeg >=4.4. Fetch-t
 
 ## AI providers
 
-The commands below describe the Rust CLI. The [Blood port](../../../blood/README.md#optional-ai-extraction)
-uses the same provider IDs and environment settings. It caches raw source
-data and can parse YouTube comments locally.
+The commands below describe `fetch-mix`. It caches raw source data and can
+parse YouTube comments locally.
 
 Auto selection takes the first provider with a nonempty configuration variable in this order. Explicit `--llm-model` overrides every model below. OLLAMA_MODEL and LITELLM_MODEL override only their respective defaults. Values are inspected for presence; provider inspection does not make an API request or prove credentials work.
 

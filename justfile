@@ -1,39 +1,41 @@
+set shell := ["sh", "-eu", "-c"]
+
 default:
     @just --list
 
 # Prepare development dependencies
 setup:
-    rustup component add clippy rustfmt llvm-tools-preview
-    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
-    cargo fetch --locked
+    blood pkg lock
 
+# Build the development binary
 build:
-    cargo build --release --bin fetch-mix
     mkdir -p bin
-    cp target/release/fetch-mix bin/fetch-mix
+    blood --frozen build -o bin/fetch-mix
 
-test:
-    bash scripts/run-tests.sh cargo test --all-targets
+# Typecheck the package
+typecheck:
+    blood --frozen check
 
+# Soundness, style and dead-code lints
 lint:
-    cargo clippy --all-targets -- -D warnings
+    blood --frozen lint
 
-fmt:
-    cargo fmt --package fetch-mix-cli
+# Standalone unit tests, guarded
+test:
+    blood --frozen test --engine native --guard
 
-fmt-check:
-    cargo fmt --package fetch-mix-cli -- --check
+# Standalone CLI, workflow, provisioning and release/cache smoke tests
+smoke: build
+    tests/cli-smoke.sh ./bin/fetch-mix
+    python3 tests/workflows.py ./bin/fetch-mix
+    python3 tests/provision.py ./bin/fetch-mix
+    python3 tests/release-parity.py ./bin/fetch-mix
 
-coverage:
-    bash scripts/run-tests.sh cargo llvm-cov --all-targets --fail-under-lines 90 --fail-under-functions 90
+# Full check: typecheck, lint, unit tests, and smoke tests
+check: typecheck lint test smoke
 
-check: fmt-check lint test coverage
-
-run *args:
-    cargo run --bin fetch-mix -- {{ args }}
-
-run-ai *args:
-    AGENT=1 cargo run --bin fetch-mix -- {{ args }}
+run *args: build
+    ./bin/fetch-mix {{ args }}
 
 # Remove ignored, reinstallable outputs and expired scratch files
 clean:
@@ -54,7 +56,3 @@ clean:
         find .tmp -xdev -mindepth 1 -maxdepth 1 -type f -mtime +0 -ctime +0 \
             -exec git --literal-pathspecs clean -fX -- {} +
     fi
-
-# Build or check the Blood port on this branch.
-blood *args:
-    just --justfile blood/justfile {{ args }}
