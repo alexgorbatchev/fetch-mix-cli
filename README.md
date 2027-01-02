@@ -93,7 +93,7 @@ The [usage skill](skills/fetch-mix/SKILL.md) covers commands, aliases, JSON resu
 
 # Building from source
 
-`fetch-mix` targets Blood 0.0.28 and needs Clang 16 or newer to compile.
+`fetch-mix` targets Blood 0.0.30 and needs Clang 16 or newer to compile.
 
 ```sh
 just setup   # lock the pinned dependencies

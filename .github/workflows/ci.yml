@@ -26,9 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.28
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.30
           printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - uses: extractions/setup-just@v4

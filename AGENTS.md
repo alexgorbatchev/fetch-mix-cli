@@ -6,7 +6,7 @@ status: current
 
 # fetch-mix development
 
-`fetch-mix` is a Blood 0.0.28 package (`fetch_mix_cli`, entry `fetch_mix_cli.main`). It uses the pinned `cli-command-kit-blood`, `cli-event-stream-blood`, and `cli-deps-blood` dependencies plus the first-party `regex` and `html` packages. The final Go implementation is on the `go-legacy` branch; there is no Rust implementation.
+`fetch-mix` is a Blood 0.0.30 package (`fetch_mix_cli`, entry `fetch_mix_cli.main`). It uses the pinned `cli-command-kit-blood`, `cli-event-stream-blood`, and `cli-deps-blood` dependencies plus the first-party `regex` and `html` packages. The final Go implementation is on the `go-legacy` branch; there is no Rust implementation.
 
 Read the `anomalyco-blood` skill for language conventions, and the CLI, documentation, skill-writing and prompt-writing guidance before changing their corresponding interfaces.
 

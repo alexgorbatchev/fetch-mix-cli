@@ -1,7 +1,7 @@
 Package {
     name: "fetch_mix_cli"
     version: "2.2.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "fetch_mix_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {}
