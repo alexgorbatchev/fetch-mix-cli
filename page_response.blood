@@ -39,8 +39,14 @@ priv fn page_response(raw: [u8], exit: std.sys.Exit, requested: str, error: str)
         fail RunError { message: error.clone() }
     }
     if status >= 400 && status < 600 {
-        let url = try { http_url(fields[url_start..fields.len()])?.href() } catch {
-            RunError { .. } => requested.clone(),
+        // A redirect target that embedded credentials must never be reported. curl's own
+        // write-out strips userinfo on some platforms, so check the Location headers too.
+        let url = if redirect_hides_credentials(raw[0..body_start]) {
+            requested.clone()
+        } else {
+            try { http_url(fields[url_start..fields.len()])?.href() } catch {
+                RunError { .. } => requested.clone(),
+            }
         }
         let category = if status < 500 { "client" } else { "server" }
         fail RunError { message: "HTTP status $category error ($status $reason) for url ($url)" }
@@ -90,6 +96,31 @@ priv fn page_headers(raw: [u8], redirects: u64, status: u64, error: str) -> (u64
         }
     }
     fail RunError { message: error.clone() }
+}
+
+/// Whether any `Location:` header in the response named a URL with embedded credentials.
+/// curl's `%{url_effective}` strips userinfo on some platforms but the headers keep it, so
+/// an error must check the headers directly and report the requested URL instead.
+priv fn redirect_hides_credentials(raw: [u8]) -> bool {
+    let offset = 0u64
+    while offset + 10 < raw.len {
+        let line_end = std.bytes.find_byte(raw, offset, raw.len, 10u8)
+        if line_end == raw.len { break }
+        let line = raw[offset..if raw[line_end - 1] == 13u8 { line_end - 1 } else { line_end }]
+        offset = line_end + 1
+        if line.len() <= 10 { continue }
+        if std.text.ascii_lower_str(std.text.from_utf8_lossy(line[..10])) != "location: " { continue }
+        let value = std.text.from_utf8_lossy(line[10..]).trim().clone()
+        if value.is_empty() { continue }
+        let has_userinfo = try {
+            let url = std.url.parse(value)?
+            !url.userinfo.is_empty()
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if has_userinfo { return true }
+    }
+    false
 }
 
 priv fn escape_http_reason(bytes: [u8]) -> str {
